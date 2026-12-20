@@ -70,6 +70,10 @@ function utcDay(value: string): number {
   return stamp;
 }
 
+export function nextCalendarDay(day: string) {
+  return new Date(utcDay(day) + DAY).toISOString().slice(0, 10);
+}
+
 // FullCalendar usa fim exclusivo e pode mostrar 6 semanas. O Zoho aceita
 // no máximo 31 dias por consulta. Meia-noite de Brasília = 03:00 UTC.
 export function eventRanges(from?: string, to?: string) {

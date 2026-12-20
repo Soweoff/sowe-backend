@@ -110,6 +110,10 @@ export class BookingService {
     const event = await this.zoho.getEvent(CALENDAR, id);
     if (!isPendingEvent(event))
       throw new NotFoundException('Pedido não encontrado.');
+    if (!event.etag)
+      throw new ConflictException(
+        'Não foi possível confirmar a versão do pedido.',
+      );
     return event;
   }
 
