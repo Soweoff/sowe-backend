@@ -1,0 +1,325 @@
+import { ConfigService } from '@nestjs/config';
+import axios, { type AxiosRequestConfig } from 'axios';
+import { ZohoController } from './zoho.controller';
+import { ZohoService } from './zoho.service';
+import { eventRanges, readDescription, zohoLocalDate } from './zoho.events';
+import { BookingService } from '../booking/booking.service';
+
+const id = 'teste@zoho.com';
+const notes =
+  'Contato: ana@example.org\nAssunto: Edição & VFX + 3D\nPedido feito pelo site';
+const event = {
+  uid: id,
+  title: '⏳ PENDENTE · Ana',
+  description: '[STATUS:Pendente] \n\n' + notes,
+  dateandtime: { start: '20261222T090000-0300', end: '20261222T100000-0300' },
+  etag: '123',
+};
+const edit = {
+  title: 'Nova reunião',
+  start: '2026-12-22T09:00',
+  end: '2026-12-22T10:00',
+};
+
+function setup() {
+  const zoho = new ZohoService(
+    new ConfigService({
+      ZOHO_CALENDAR_ID: 'personal-test',
+      ZOHO_TNK_STORE_CALENDAR_ID: 'store-test',
+      ZOHO_CALENDAR_API_URL: 'https://example.invalid',
+    }),
+  );
+  jest.spyOn(zoho, 'getAccessToken').mockResolvedValue('mock');
+  const request = jest.spyOn(axios, 'request');
+  request.mockRejectedValue(new Error('Chamada inesperada'));
+  const reply = (...events: object[]) =>
+    request.mockResolvedValueOnce({ data: { events } });
+  const sent = () => {
+    const config: AxiosRequestConfig = request.mock.calls.at(-1)![0];
+    const form = (config.data ?? config.params) as URLSearchParams;
+    return JSON.parse(form.get('eventdata')!) as Record<string, unknown>;
+  };
+  return { zoho, booking: new BookingService(zoho), request, reply, sent };
+}
+
+afterEach(() => jest.restoreAllMocks());
+
+describe('Descrições no Zoho', () => {
+  it('pede descrição e recupera texto e status na listagem', async () => {
+    const { zoho, request } = setup();
+    request.mockImplementationOnce((config) =>
+      Promise.resolve({
+        data: {
+          events: [
+            config.headers?.Accept === 'application/json+large'
+              ? event
+              : { ...event, description: undefined },
+          ],
+        },
+      }),
+    );
+    const [row] = await zoho.getEvents('personal');
+    expect(row).toMatchObject({ description: notes, status: 'Pendente' });
+  });
+
+  it('não converte ausência de texto em uma mensagem do painel', async () => {
+    const { zoho, reply } = setup();
+    reply({ ...event, description: undefined });
+    const [row] = await zoho.getEvents('tnk_store');
+    expect(row.description ?? '').toBe('');
+  });
+
+  it('preserva contato, assunto e lembretes ao aprovar', async () => {
+    const { booking, request, reply, sent } = setup();
+    reply(event);
+    reply(event);
+    reply({ ...event, description: '[STATUS:Agendado] \n\n' + notes });
+    expect((await booking.approve(id)).warning).toBeUndefined();
+    expect(sent()).toEqual({
+      title: 'Reunião · Ana',
+      description: '[STATUS:Agendado] \n\n' + notes,
+    });
+    expect(request.mock.calls.at(-1)![0].method).toBe('PATCH');
+  });
+
+  it('impede aprovação sem recuperar o contato', async () => {
+    const { booking, reply, request } = setup();
+    reply({ ...event, description: undefined });
+    await expect(booking.approve(id)).rejects.toMatchObject({ status: 409 });
+    expect(request.mock.calls.every(([req]) => req.method === 'GET')).toBe(
+      true,
+    );
+  });
+
+  it('não envia uma descrição fictícia em uma troca de título', async () => {
+    const { zoho, reply, sent } = setup();
+    reply(event);
+    reply(event);
+    await zoho.updateEvent('personal', id, {
+      ...edit,
+      description: 'Sem descrição adicional',
+    });
+    expect(sent()).toEqual({ title: edit.title });
+  });
+});
+
+describe('Integração do calendário com o painel e o agendamento público', () => {
+  it('preserva quebras, acentos, símbolos e uma marca escrita pelo usuário', async () => {
+    const { zoho, reply, sent, request } = setup();
+    const description =
+      'Olá! 🎬 + 3D & 50%\n[STATUS: exemplo] #1\n  Novo roteiro';
+    reply({ ...event, description: '[STATUS:Feito] \n\n' + description });
+    const result = await zoho.createEvent('personal', {
+      ...edit,
+      description,
+      status: 'Feito',
+    });
+    expect(result.warning).toBeUndefined();
+    expect(sent().description).toBe('[STATUS:Feito] \n\n' + description);
+    expect(request.mock.calls[0][0].method).toBe('POST');
+    expect(
+      readDescription({ description: String(sent().description) }),
+    ).toEqual({ status: 'Feito', description });
+  });
+
+  it('confere os detalhes quando a resposta de criação omite a descrição', async () => {
+    const { zoho, reply, request } = setup();
+    reply({ uid: id });
+    reply(event);
+    const result = await zoho.createEvent('tnk_store', {
+      ...edit,
+      status: 'Pendente',
+      description: notes,
+    });
+    expect(result.warning).toBeUndefined();
+    expect(request.mock.calls.map(([config]) => config.method)).toEqual([
+      'POST',
+      'GET',
+    ]);
+    expect(request.mock.calls[1][0].url).toBe(
+      'https://example.invalid/calendars/store-test/events/teste@zoho.com',
+    );
+    expect(request.mock.calls[1][0].headers?.Accept).toBe(
+      'application/json+large',
+    );
+  });
+
+  it('avisa sobre divergência sem repetir a criação', async () => {
+    const { zoho, reply, request } = setup();
+    reply({ uid: id });
+    reply({ ...event, description: undefined });
+    const result = await zoho.createEvent('personal', {
+      ...edit,
+      description: notes,
+    });
+    expect(result.warning).toContain('não confirmou');
+    expect(request).toHaveBeenCalledTimes(2);
+  });
+
+  it('altera somente a descrição editada, mantendo status e versão', async () => {
+    const { zoho, reply, request, sent } = setup();
+    reply(event);
+    reply({ ...event, description: '[STATUS:Pendente] \n\nAtualização & 3D' });
+    await zoho.updateEvent('personal', id, {
+      ...edit,
+      title: event.title,
+      description: 'Atualização & 3D',
+      etag: '123',
+    });
+    expect(sent()).toEqual({
+      description: '[STATUS:Pendente] \n\nAtualização & 3D',
+    });
+    expect(request.mock.calls[1][0].headers?.ETag).toBe('123');
+  });
+
+  it('permite limpar o texto explicitamente sem perder o status', async () => {
+    const { zoho, reply, sent } = setup();
+    reply(event);
+    reply({ ...event, description: '[STATUS:Pendente]' });
+    await zoho.updateEvent('personal', id, {
+      ...edit,
+      title: event.title,
+      description: '',
+    });
+    expect(sent()).toEqual({ description: '[STATUS:Pendente] \n\n' });
+  });
+
+  it('evita atualizar com uma versão desatualizada', async () => {
+    const { zoho, reply, request } = setup();
+    reply(event);
+    await expect(
+      zoho.updateEvent('personal', id, { ...edit, etag: '122' }),
+    ).rejects.toMatchObject({ status: 409 });
+    expect(request).toHaveBeenCalledTimes(1);
+  });
+
+  it('não aprova quando a consulta falha nem recusa um pedido já confirmado', async () => {
+    const { booking, reply, request } = setup();
+    jest.spyOn(console, 'error').mockImplementation(() => undefined);
+    request.mockRejectedValueOnce({ response: { status: 404 } });
+    await expect(booking.approve(id)).rejects.toMatchObject({ status: 404 });
+    reply({ ...event, title: 'Reunião · Ana' });
+    await expect(booking.reject(id)).rejects.toMatchObject({ status: 404 });
+    expect(request.mock.calls.map(([config]) => config.method)).toEqual([
+      'GET',
+      'GET',
+    ]);
+  });
+
+  it('recupera o contato pelo detalhe quando a lista vem incompleta', async () => {
+    const { booking, reply, request } = setup();
+    reply({ ...event, description: undefined });
+    reply();
+    reply(event);
+    expect(await booking.listPending()).toMatchObject([
+      { id, contact: 'ana@example.org', subject: 'Edição & VFX + 3D' },
+    ]);
+    expect(request).toHaveBeenCalledTimes(3);
+  });
+
+  it('lê texto rico e normaliza CRLF sem renderizar HTML', () => {
+    expect(
+      readDescription({
+        richtext_description:
+          '<div>[STATUS:Feito]<br><br>Olá &amp; ação</div><div>Vídeo</div>',
+      }),
+    ).toEqual({ status: 'Feito', description: 'Olá & ação\nVídeo' });
+    expect(
+      readDescription({
+        description: '[STATUS:Feito] \r\n\r\nAnotação\r\nlinha 2',
+      }).description,
+    ).toBe('Anotação\nlinha 2');
+  });
+
+  it('mantém uma única série nas 6 semanas do calendário', async () => {
+    const { zoho, reply, request } = setup();
+    reply(event);
+    reply(event);
+    expect(
+      await zoho.getEvents('personal', '2026-12-01', '2027-01-12'),
+    ).toHaveLength(1);
+    expect(request).toHaveBeenCalledTimes(2);
+    expect(eventRanges('2026-12-01', '2027-01-12')).toEqual([
+      { start: '20261201T030000Z', end: '20270101T025959Z' },
+      { start: '20270101T030000Z', end: '20270112T025959Z' },
+    ]);
+    expect(zohoLocalDate('20261222T120000Z')).toBe('2026-12-22T09:00:00');
+    expect(zohoLocalDate('20261222T090000-0300')).toBe('2026-12-22T09:00:00');
+  });
+
+  it('recusa intervalo inválido e resposta malformada em vez de liberar horários', async () => {
+    const { zoho, request, booking } = setup();
+    await expect(
+      zoho.getEvents('personal', '2026-02-30', '2026-03-02'),
+    ).rejects.toMatchObject({ status: 400 });
+    expect(request).not.toHaveBeenCalled();
+    request.mockResolvedValueOnce({ data: { error: 'INVALID_REQUEST' } });
+    await expect(booking.getSlots()).rejects.toMatchObject({ status: 502 });
+  });
+
+  it('não expõe contato da agenda pessoal, convidados ou detalhes privados ao usuário', async () => {
+    const { zoho, reply } = setup();
+    const controller = new ZohoController(zoho);
+    const privateEvent = {
+      ...event,
+      attendees: [{ email: 'teste@example.org' }],
+    };
+    reply(privateEvent);
+    reply(privateEvent);
+    reply({ ...privateEvent, isprivate: true });
+    const [row] = await controller.getEvents(
+      { user: { role: 'USER' } },
+      'personal',
+    );
+    expect(JSON.stringify(row)).not.toMatch(
+      /Ana|example.org|Contato|attendees|etag/,
+    );
+    const [full] = await controller.getEvents(
+      { user: { role: 'ADMIN' } },
+      'personal',
+    );
+    expect(full.description).toBe(notes);
+    const [restricted] = await controller.getEvents(
+      { user: { role: 'USER' } },
+      'tnk_store',
+    );
+    expect(restricted.description).toBeUndefined();
+  });
+});
+
+describe('Edições parciais no Zoho', () => {
+  it('altera texto de evento de dia inteiro sem forçar novo horário ou remover recorrência', async () => {
+    const { zoho, reply, sent } = setup();
+    const allDay = {
+      ...event,
+      dateandtime: { start: '20261222', end: '20261222' },
+      rrule: 'FREQ=WEEKLY;BYDAY=TU',
+    };
+    reply(allDay);
+    reply({ ...allDay, description: '[STATUS:Pendente] \n\nNovo texto' });
+    await zoho.updateEvent('personal', id, {
+      description: 'Novo texto',
+      etag: '123',
+    });
+    expect(sent()).toEqual({ description: '[STATUS:Pendente] \n\nNovo texto' });
+  });
+
+  it('não repete POST após timeout', async () => {
+    const { zoho, request } = setup();
+    jest.spyOn(console, 'error').mockImplementation(() => undefined);
+    request.mockRejectedValueOnce({ code: 'ETIMEDOUT' });
+    await expect(zoho.createEvent('personal', edit)).rejects.toMatchObject({
+      status: 504,
+    });
+    expect(request).toHaveBeenCalledTimes(1);
+  });
+
+  it('rejeita exclusão de evento modificado após a leitura', async () => {
+    const { zoho, reply, request } = setup();
+    reply(event);
+    await expect(zoho.deleteEvent('personal', id, '122')).rejects.toMatchObject(
+      { status: 409 },
+    );
+    expect(request).toHaveBeenCalledTimes(1);
+  });
+});

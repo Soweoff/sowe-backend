@@ -22,28 +22,34 @@ import {
   toPendingBooking,
 } from './booking.utils';
 
+type CalendarEvents = Awaited<ReturnType<ZohoService['getEvents']>>;
 const CALENDAR = 'personal';
 const EVENTS_CACHE_MS = 60 * 1000; // evita consultar o Zoho a cada visita
 
 @Injectable()
 export class BookingService {
-  private eventsCache: { at: number; events: any[] } | null = null;
+  private eventsCache: { at: number; events: CalendarEvents } | null = null;
   // Pedidos são tratados um de cada vez: duas pessoas não pegam o mesmo horário.
   private queue: Promise<unknown> = Promise.resolve();
 
   constructor(private readonly zoho: ZohoService) {}
 
-  private async loadEvents(fresh = false): Promise<any[]> {
+  private async loadEvents(fresh = false): Promise<CalendarEvents> {
     const cached = this.eventsCache;
     if (!fresh && cached && Date.now() - cached.at < EVENTS_CACHE_MS) {
       return cached.events;
     }
-    const events = await this.zoho.getEvents(CALENDAR);
+    const today = toLocalBrt(new Date()).slice(0, 10);
+    const events = await this.zoho.getEvents(
+      CALENDAR,
+      today,
+      addDaysLocal(today, MAX_DAYS_AHEAD + 1),
+    );
     this.eventsCache = { at: Date.now(), events };
     return events;
   }
 
-  private busyFrom(events: any[], nowLocal: string) {
+  private busyFrom(events: CalendarEvents, nowLocal: string) {
     const today = nowLocal.slice(0, 10);
     return expandBusy(events, today, addDaysLocal(today, MAX_DAYS_AHEAD + 1));
   }
@@ -80,67 +86,99 @@ export class BookingService {
         );
       }
 
-      if (!isSlotAvailable(dto.start, nowLocal, this.busyFrom(events, nowLocal))) {
+      if (
+        !isSlotAvailable(dto.start, nowLocal, this.busyFrom(events, nowLocal))
+      ) {
         throw new ConflictException(
           'Esse horário não está mais disponível. Escolha outro.',
         );
       }
 
-      await this.zoho.createEvent(CALENDAR, buildPendingEvent(dto, nowLocal));
+      const { warning } = await this.zoho.createEvent(
+        CALENDAR,
+        buildPendingEvent(dto, nowLocal),
+      );
       this.eventsCache = null;
 
-      return { ok: true };
+      return { ok: true, warning };
     });
   }
 
   // ----- Administração -----
 
   private async findPending(id: string) {
-    const events = await this.loadEvents(true);
-    const found = events.find((e) => e.id === id && isPendingEvent(e));
-    if (!found) throw new NotFoundException('Pedido não encontrado.');
-    return toPendingBooking(await this.withDescription(found));
-  }
-
-  // A lista do Zoho não traz a descrição: buscamos só dos pedidos pendentes.
-  private async withDescription(e: any) {
-    if (/^Contato:/m.test(e.description ?? '')) return e;
-    try {
-      const description = await this.zoho.getEventDescription(CALENDAR, e.id);
-      return { ...e, description };
-    } catch {
-      return e;
-    }
+    const event = await this.zoho.getEvent(CALENDAR, id);
+    if (!isPendingEvent(event))
+      throw new NotFoundException('Pedido não encontrado.');
+    return event;
   }
 
   async listPending() {
-    const events = await this.loadEvents(true);
-    const pending = await Promise.all(
-      events.filter(isPendingEvent).map((e) => this.withDescription(e)),
+    // Inclui também o mês anterior para revisar pedidos recentes já vencidos.
+    const today = toLocalBrt(new Date()).slice(0, 10);
+    const events = await this.zoho.getEvents(
+      CALENDAR,
+      addDaysLocal(today, -31),
+      addDaysLocal(today, MAX_DAYS_AHEAD + 1),
     );
-    return pending
-      .map(toPendingBooking)
-      .sort((a, b) => a.start.localeCompare(b.start));
+    const pending: ReturnType<typeof toPendingBooking>[] = [];
+    for (const event of events.filter(isPendingEvent)) {
+      if (!event.start || !event.end) continue;
+      let description = event.description;
+      if (
+        !toPendingBooking({ ...event, start: event.start, end: event.end })
+          .contact
+      ) {
+        // Só consultar detalhes se o resumo veio incompleto. Uma falha não
+        // deve esconder os demais pedidos nem virar texto de um evento.
+        try {
+          description = (await this.findPending(event.id)).description;
+        } catch (error) {
+          if (error instanceof NotFoundException) continue;
+          description = '';
+        }
+      }
+      pending.push(
+        toPendingBooking({
+          ...event,
+          description,
+          start: event.start,
+          end: event.end,
+        }),
+      );
+    }
+    return pending.sort((a, b) => a.start.localeCompare(b.start));
   }
 
   async approve(id: string) {
-    const booking = await this.findPending(id);
-
-    await this.zoho.updateEvent(CALENDAR, id, {
+    const event = await this.findPending(id);
+    if (!event.start || !event.end)
+      throw new ConflictException('Horário incompleto no Zoho.');
+    const booking = toPendingBooking({
+      ...event,
+      start: event.start,
+      end: event.end,
+    });
+    if (!booking.contact) {
+      throw new HttpException(
+        'Não foi possível ler o contato no Zoho. Confira a descrição antes de aprovar.',
+        HttpStatus.CONFLICT,
+      );
+    }
+    const { warning } = await this.zoho.updateEvent(CALENDAR, id, {
       title: approvedTitle(booking.name),
-      start: booking.start,
-      end: booking.end,
+      etag: event.etag,
       description: booking.description,
       status: 'Agendado',
     });
     this.eventsCache = null;
 
-    return { ok: true };
+    return { ok: true, warning };
   }
 
   async reject(id: string) {
-    await this.findPending(id); // só apaga eventos que são pedidos pendentes
-    await this.zoho.deleteEvent(CALENDAR, id);
+    const event = await this.findPending(id);
+    await this.zoho.deleteEvent(CALENDAR, id, event.etag);
     this.eventsCache = null;
     return { ok: true };
   }
