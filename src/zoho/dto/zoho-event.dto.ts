@@ -1,3 +1,4 @@
+import { PartialType } from '@nestjs/swagger';
 import {
   ArrayMaxSize,
   IsArray,
@@ -40,7 +41,7 @@ export class ZohoEventDto {
 
   @IsOptional()
   @IsString()
-  @MaxLength(5000)
+  @MaxLength(10000)
   description?: string;
 
   @IsOptional()
@@ -84,4 +85,13 @@ export class ZohoEventDto {
   @IsOptional()
   @IsEmail()
   attendeeEmail?: string;
+}
+
+export class UpdateZohoEventDto extends PartialType(ZohoEventDto, {
+  skipNullProperties: false,
+}) {
+  @IsOptional()
+  @IsString()
+  @Matches(/^\d{1,30}$/)
+  etag?: string;
 }

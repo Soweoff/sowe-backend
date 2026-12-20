@@ -11,26 +11,30 @@ import {
   withRetry,
 } from './zoho.utils';
 
+import {
+  type ZohoEvent,
+  eventDescription,
+  readDescription,
+  ZOHO_DETAILS,
+  LEGACY_PLACEHOLDER,
+  eventRanges,
+  zohoLocalDate,
+} from './zoho.events';
+
+import type { ZohoEventDto, UpdateZohoEventDto } from './dto/zoho-event.dto';
+
 type CalendarKey = 'personal' | 'tnk_store';
-type ReminderAction = 'email' | 'popup' | 'notification';
 
-interface ZohoEventPayload {
-  title: string;
-  start: string;
-  end: string;
-  description?: string;
-  status?: string;
+interface TokenResponse {
+  error?: string;
+  access_token?: string;
+  expires_in_sec?: number | string;
+  expires_in?: number | string;
+}
 
-  isRecurring?: boolean;
-  repeatUntil?: string;
-  daysOfWeek?: string[];
-
-  reminderEnabled?: boolean;
-  reminderAction?: ReminderAction;
-  reminderMinutes?: number;
-
-  notifyPersonal?: boolean;
-  attendeeEmail?: string;
+interface ZohoError {
+  response?: { status?: number };
+  code?: string;
 }
 
 const REQUEST_TIMEOUT_MS = 15_000;
@@ -85,10 +89,14 @@ export class ZohoService {
     try {
       const response = await withRetry(
         () =>
-          axios.post(`${this.accountsUrl}/oauth/v2/token`, body, {
-            timeout: REQUEST_TIMEOUT_MS,
-            headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
-          }),
+          axios.post<TokenResponse>(
+            `${this.accountsUrl}/oauth/v2/token`,
+            body,
+            {
+              timeout: REQUEST_TIMEOUT_MS,
+              headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+            },
+          ),
         {
           retries: RETRIES,
           baseDelayMs: RETRY_BASE_DELAY_MS,
@@ -101,11 +109,12 @@ export class ZohoService {
       }
 
       return {
-        token: response.data.access_token as string,
+        token: response.data.access_token,
         expiresInSec: parseExpiresInSec(response.data),
       };
-    } catch (error: any) {
-      console.error('ZOHO AUTH ERROR:', error.response?.data || error.message);
+    } catch (error) {
+      const cause = error as ZohoError;
+      console.error('ZOHO AUTH ERROR:', cause?.response?.status ?? cause?.code);
 
       // Não usamos 401 aqui de propósito: o frontend trata 401 como
       // "sessão expirada" e deslogaria o usuário por um problema do Zoho.
@@ -120,7 +129,7 @@ export class ZohoService {
     return this.tokenCache.get(() => this.requestNewToken());
   }
 
-  private async send<T = any>(
+  private async send<T = unknown>(
     config: AxiosRequestConfig,
     forceNewToken: boolean,
   ): Promise<AxiosResponse<T>> {
@@ -128,7 +137,7 @@ export class ZohoService {
 
     const token = await this.getAccessToken();
 
-    return axios.request<T>({
+    const response = await axios.request<T>({
       timeout: REQUEST_TIMEOUT_MS,
       ...config,
       headers: {
@@ -136,6 +145,19 @@ export class ZohoService {
         Authorization: `Zoho-oauthtoken ${token}`,
       },
     });
+
+    // Algumas respostas do provedor sinalizam erro dentro de um HTTP 200.
+    const body = response.data as {
+      error?: unknown;
+      errors?: unknown[];
+    } | null;
+    if (body?.error || body?.errors?.length) {
+      throw new HttpException(
+        'O Zoho não confirmou a operação.',
+        HttpStatus.BAD_GATEWAY,
+      );
+    }
+    return response;
   }
 
   /**
@@ -146,15 +168,15 @@ export class ZohoService {
    * - novas tentativas em falhas transitórias (rede, 429, 5xx), apenas para
    *   operações idempotentes. Criar evento NÃO é repetido, para não duplicar.
    */
-  private async zohoRequest<T = any>(
+  private async zohoRequest<T = unknown>(
     config: AxiosRequestConfig,
     idempotent: boolean,
   ): Promise<AxiosResponse<T>> {
     const run = async () => {
       try {
         return await this.send<T>(config, false);
-      } catch (error: any) {
-        if (error?.response?.status === 401) {
+      } catch (error) {
+        if ((error as ZohoError)?.response?.status === 401) {
           return this.send<T>(config, true);
         }
 
@@ -173,19 +195,26 @@ export class ZohoService {
 
   // Traduz o erro do Zoho para uma resposta clara. O motivo real fica nos
   // logs do servidor (procure por "ZOHO ERROR").
-  private toHttpException(error: any, fallbackMessage: string): HttpException {
+  private toHttpException(
+    error: unknown,
+    fallbackMessage: string,
+  ): HttpException {
     if (error instanceof HttpException) return error;
 
     if (error instanceof RangeError) {
       return new HttpException(error.message, HttpStatus.BAD_REQUEST);
     }
 
-    const status: number | undefined = error?.response?.status;
+    const cause = error as ZohoError;
+    const status = cause?.response?.status;
 
     console.error(
-      `ZOHO ERROR [${fallbackMessage}] status=${status ?? error?.code ?? 'n/a'}`,
-      error?.response?.data || error?.message,
+      `ZOHO ERROR [${fallbackMessage}] status=${status ?? cause?.code ?? 'n/a'}`,
     );
+
+    if (status === 409 || status === 412) {
+      return this.staleEvent();
+    }
 
     if (status === 429) {
       return new HttpException(
@@ -208,7 +237,7 @@ export class ZohoService {
       );
     }
 
-    if (error?.code === 'ECONNABORTED' || error?.code === 'ETIMEDOUT') {
+    if (cause?.code === 'ECONNABORTED' || cause?.code === 'ETIMEDOUT') {
       return new HttpException(
         'O Zoho demorou demais para responder. Tente novamente.',
         HttpStatus.GATEWAY_TIMEOUT,
@@ -241,29 +270,8 @@ export class ZohoService {
 
   private normalizeCalendar(calendar?: string): CalendarKey {
     if (calendar === 'personal') return 'personal';
-    if (calendar === 'tnk_store') return 'tnk_store';
-    return 'tnk_store';
-  }
-
-  private formatZohoDate(zDate: string): string | null {
-    if (!zDate) return null;
-
-    if (zDate.length === 8) {
-      return `${zDate.substring(0, 4)}-${zDate.substring(4, 6)}-${zDate.substring(6, 8)}`;
-    }
-
-    if (zDate.length >= 15 && zDate.includes('T')) {
-      const y = zDate.substring(0, 4);
-      const m = zDate.substring(4, 6);
-      const d = zDate.substring(6, 8);
-      const h = zDate.substring(9, 11);
-      const min = zDate.substring(11, 13);
-      const sec = zDate.substring(13, 15);
-
-      return `${y}-${m}-${d}T${h}:${min}:${sec}`;
-    }
-
-    return zDate;
+    if (calendar === 'tnk_store' || calendar === undefined) return 'tnk_store';
+    throw new HttpException('Calendário inválido.', HttpStatus.BAD_REQUEST);
   }
 
   private getEventDuration(
@@ -291,7 +299,7 @@ export class ZohoService {
   }
 
   private buildFullCalendarRRule(
-    event: any,
+    event: ZohoEvent,
     start?: string | null,
   ): string | undefined {
     if (!event.rrule || !start) return undefined;
@@ -310,10 +318,10 @@ export class ZohoService {
     return `DTSTART:${y}${m}${d}T${h}${min}${s}\nRRULE:${event.rrule}`;
   }
 
-  private buildReminders(eventData: ZohoEventPayload) {
+  private buildReminders(eventData: UpdateZohoEventDto) {
     if (!eventData.reminderEnabled) return undefined;
 
-    const action: ReminderAction = eventData.reminderAction || 'notification';
+    const action = eventData.reminderAction || 'notification';
     const minutes = Number(eventData.reminderMinutes ?? 5);
 
     if (!Number.isFinite(minutes) || minutes < 0) {
@@ -331,7 +339,7 @@ export class ZohoService {
     ];
   }
 
-  private buildPersonalAttendee(eventData: ZohoEventPayload) {
+  private buildPersonalAttendee(eventData: UpdateZohoEventDto) {
     if (!eventData.notifyPersonal) return undefined;
 
     const email =
@@ -349,69 +357,48 @@ export class ZohoService {
     ];
   }
 
-  private applyNotificationsToEventObj(
-    eventObj: any,
-    eventData: ZohoEventPayload,
-  ) {
-    const reminders = this.buildReminders(eventData);
-    const attendees = this.buildPersonalAttendee(eventData);
-
-    if (reminders) {
-      eventObj.reminders = reminders;
-      eventObj.calendar_alarm = true;
-    } else {
-      eventObj.calendar_alarm = false;
+  private optionalFields(eventData: UpdateZohoEventDto, editing = false) {
+    const fields: Record<string, unknown> = {};
+    if (eventData.reminderEnabled != null) {
+      fields.calendar_alarm = eventData.reminderEnabled;
+      if (eventData.reminderEnabled)
+        fields.reminders = this.buildReminders(eventData);
+      else if (editing) fields.reminders = [];
     }
-
-    if (attendees) {
-      eventObj.attendees = attendees;
-      eventObj.notify_attendee = 2;
-    } else {
-      eventObj.notify_attendee = 0;
+    if (eventData.notifyPersonal != null) {
+      const attendees = this.buildPersonalAttendee(eventData);
+      if (attendees) fields.attendees = attendees;
+      fields.notify_attendee = attendees ? 2 : 0;
     }
+    if (eventData.isRecurring) {
+      if (!eventData.repeatUntil || !eventData.daysOfWeek?.length) {
+        throw new HttpException(
+          'Informe os dias e o fim da repetição.',
+          HttpStatus.BAD_REQUEST,
+        );
+      }
+      const until = eventData.repeatUntil.replace(/-/g, '');
+      fields.rrule = `FREQ=WEEKLY;BYDAY=${eventData.daysOfWeek.join(',')};UNTIL=${until}T235959Z`;
+    }
+    return fields;
   }
 
-  // Monta o objeto de evento no formato do Zoho (usado ao criar e ao editar).
-  private buildEventObj(eventData: ZohoEventPayload) {
-    const status = eventData.status || 'Agendado';
-    const hiddenStatusTag = `[STATUS:${status}] \n\n`;
-
-    const start = toZohoFormat(eventData.start);
-    const end = toZohoFormat(eventData.end);
-
-    // Mesmo formato e mesmo fuso, então a comparação de texto é segura.
-    if (end < start) {
+  private dateAndTime(startValue?: string, endValue?: string) {
+    if (!startValue || !endValue) {
       throw new HttpException(
-        'O término não pode ser antes do início.',
+        'Informe o início e o término juntos.',
         HttpStatus.BAD_REQUEST,
       );
     }
-
-    const eventObj: any = {
-      title: eventData.title,
-      description: hiddenStatusTag + (eventData.description || ''),
-      dateandtime: {
-        timezone: 'America/Sao_Paulo',
-        start,
-        end,
-      },
-    };
-
-    this.applyNotificationsToEventObj(eventObj, eventData);
-
-    if (
-      eventData.isRecurring &&
-      eventData.repeatUntil &&
-      eventData.daysOfWeek &&
-      eventData.daysOfWeek.length > 0
-    ) {
-      const untilDate = eventData.repeatUntil.replace(/-/g, '');
-      const days = eventData.daysOfWeek.join(',');
-
-      eventObj.rrule = `FREQ=WEEKLY;BYDAY=${days};UNTIL=${untilDate}T235959Z`;
+    const start = toZohoFormat(startValue);
+    const end = toZohoFormat(endValue);
+    if (end <= start) {
+      throw new HttpException(
+        'O término precisa ser posterior ao início.',
+        HttpStatus.BAD_REQUEST,
+      );
     }
-
-    return eventObj;
+    return { timezone: 'America/Sao_Paulo', start, end };
   }
 
   private eventsUrl(calendarId: string) {
@@ -422,117 +409,162 @@ export class ZohoService {
     return `${this.eventsUrl(calendarId)}/${encodeEventId(eventId)}`;
   }
 
-  // O Zoho exige o ETag atual do evento para editar ou excluir.
-  private async getEtag(eventUrl: string): Promise<string> {
-    const eventInfo = await this.zohoRequest(
-      { method: 'GET', url: eventUrl },
-      true,
+  private staleEvent() {
+    return new HttpException(
+      'O evento foi alterado. Recarregue o calendário antes de salvar.',
+      HttpStatus.CONFLICT,
     );
-
-    const etag = eventInfo.data?.events?.[0]?.etag;
-
-    if (!etag) {
-      throw new HttpException(
-        'Evento não encontrado no Zoho',
-        HttpStatus.NOT_FOUND,
-      );
-    }
-
-    return String(etag);
   }
 
-  // Um evento só, incluindo a descrição (a lista do Zoho não a devolve).
-  async getEventDescription(
-    calendar: string | undefined,
-    eventId: string,
-  ): Promise<string> {
-    const calendarId = this.getCalendarId(this.normalizeCalendar(calendar));
+  private mapEvent(event: ZohoEvent, calendar: CalendarKey) {
+    const { status, description } = readDescription(event);
+    const colors: Record<string, string> = {
+      Feito: '#22c55e',
+      'Em andamento': '#f59e0b',
+      'Não iniciado': '#64748b',
+    };
+    const color = Object.hasOwn(colors, status) ? colors[status] : '#6c63ff';
+    const start = zohoLocalDate(event.dateandtime?.start ?? event.start);
+    const end = zohoLocalDate(event.dateandtime?.end ?? event.end);
+    return {
+      id: event.uid,
+      title: event.title,
+      start,
+      end,
+      rrule: this.buildFullCalendarRRule(event, start),
+      duration: this.getEventDuration(start, end),
+      backgroundColor: color,
+      borderColor: color,
+      description,
+      status,
+      calendar,
+      etag: event.etag != null ? String(event.etag) : undefined,
+      isPrivate: event.isprivate === true,
+      reminders: event.reminders ?? [],
+      calendarAlarm: event.calendar_alarm ?? false,
+      attendees: event.attendees ?? [],
+    };
+  }
 
+  async getEvent(calendar: string | undefined, eventId: string) {
+    const key = this.normalizeCalendar(calendar);
+    const url = this.eventUrl(this.getCalendarId(key), eventId);
     try {
-      const res = await this.zohoRequest(
-        {
-          method: 'GET',
-          url: this.eventUrl(calendarId, eventId),
-          headers: { Accept: 'application/json+large' },
-        },
+      const result = await this.zohoRequest<{ events?: ZohoEvent[] }>(
+        { method: 'GET', url, headers: ZOHO_DETAILS },
         true,
       );
-      const raw: string = res.data?.events?.[0]?.description ?? '';
-      return raw.replace(/\[STATUS:.*?\]/, '').trim();
-    } catch (error: any) {
+      const event = result.data?.events?.[0];
+      if (!event || event.uid !== eventId) {
+        throw new HttpException(
+          'Evento não encontrado no Zoho.',
+          HttpStatus.NOT_FOUND,
+        );
+      }
+      if (!event.etag) {
+        throw new HttpException(
+          'O Zoho não retornou a versão do evento.',
+          HttpStatus.BAD_GATEWAY,
+        );
+      }
+      return { ...this.mapEvent(event, key), etag: String(event.etag) };
+    } catch (error) {
       throw this.toHttpException(error, 'Erro ao buscar o evento no Zoho');
     }
   }
 
-  async getEvents(calendar?: string) {
-    const calendarKey = this.normalizeCalendar(calendar);
-    const calendarId = this.getCalendarId(calendarKey);
-
+  async getEvents(calendar?: string, from?: string, to?: string) {
+    const key = this.normalizeCalendar(calendar);
+    const url = this.eventsUrl(this.getCalendarId(key));
     try {
-      const eventsRes = await this.zohoRequest(
-        { method: 'GET', url: this.eventsUrl(calendarId) },
-        true,
-      );
-
-      const events = eventsRes.data?.events;
-
-      if (!events || events.length === 0) return [];
-
-      return events.map((event: any) => {
-        let rawDesc = event.description || '';
-        let status = 'Agendado';
-        let color = '#6c63ff';
-
-        const statusMatch = rawDesc.match(/\[STATUS:(.*?)\]/);
-
-        if (statusMatch) {
-          status = statusMatch[1].trim();
-          rawDesc = rawDesc.replace(statusMatch[0], '').trim();
-
-          if (status === 'Feito') color = '#22c55e';
-          else if (status === 'Em andamento') color = '#f59e0b';
-          else if (status === 'Não iniciado') color = '#64748b';
+      const events = new Map<string, ZohoEvent>();
+      for (const range of eventRanges(from, to)) {
+        const res = await this.zohoRequest<{ events?: ZohoEvent[] }>(
+          {
+            method: 'GET',
+            url,
+            headers: ZOHO_DETAILS,
+            params: {
+              range: JSON.stringify(range),
+              timezone: 'America/Sao_Paulo',
+            },
+          },
+          true,
+        );
+        if (!Array.isArray(res.data?.events)) {
+          throw new HttpException(
+            'O Zoho não retornou a agenda.',
+            HttpStatus.BAD_GATEWAY,
+          );
         }
-
-        const start = this.formatZohoDate(event.dateandtime?.start);
-        const end = this.formatZohoDate(event.dateandtime?.end);
-        const rrule = this.buildFullCalendarRRule(event, start);
-        const duration = this.getEventDuration(start, end);
-
-        return {
-          id: event.uid,
-          title: event.title,
-          start,
-          end,
-          rrule,
-          duration,
-          backgroundColor: color,
-          borderColor: color,
-          description: rawDesc || 'Sem descrição adicional',
-          status,
-          calendar: calendarKey,
-          reminders: event.reminders || [],
-          calendarAlarm: event.calendar_alarm || false,
-          attendees: event.attendees || [],
-        };
-      });
-    } catch (error: any) {
+        for (const event of res.data.events) {
+          if (!event.uid)
+            throw new HttpException(
+              'Evento do Zoho sem identificador.',
+              HttpStatus.BAD_GATEWAY,
+            );
+          // Uma série ou um evento longo pode aparecer nas duas janelas.
+          const previous = events.get(event.uid);
+          if (!previous || (!previous.description && event.description))
+            events.set(event.uid, event);
+        }
+      }
+      return Array.from(events.values(), (event) => this.mapEvent(event, key));
+    } catch (error) {
       throw this.toHttpException(error, 'Erro ao buscar eventos do Zoho');
     }
   }
 
-  async createEvent(calendar: string | undefined, eventData: ZohoEventPayload) {
+  // O resumo da gravação pode omitir a descrição. Verifique uma vez pelo
+  // identificador, sem jamais repetir o POST ou criar um segundo pedido.
+  private async checkDescription(
+    key: CalendarKey,
+    saved: ZohoEvent | undefined,
+    expected: string,
+    eventId = saved?.uid,
+  ): Promise<string | undefined> {
+    const wanted = readDescription({ description: expected });
+    const matches = (value: typeof wanted) =>
+      value.status === wanted.status &&
+      value.description.trimEnd() === wanted.description.trimEnd();
+    if (
+      saved?.uid === eventId &&
+      saved?.description &&
+      matches(readDescription(saved))
+    )
+      return;
+    if (eventId) {
+      try {
+        if (matches(await this.getEvent(key, eventId))) return;
+      } catch {
+        // A gravação já foi aceita. Avisar sem incentivar o reenvio.
+      }
+    }
+    return 'O Zoho recebeu o evento, mas não confirmou a descrição. Confira o calendário antes de tentar de novo.';
+  }
+
+  async createEvent(calendar: string | undefined, eventData: ZohoEventDto) {
     const calendarKey = this.normalizeCalendar(calendar);
     const calendarId = this.getCalendarId(calendarKey);
 
     try {
-      const eventObj = this.buildEventObj(eventData);
+      const eventObj = {
+        title: eventData.title,
+        description: eventDescription(
+          eventData.status || 'Agendado',
+          eventData.description ?? '',
+        ),
+        dateandtime: this.dateAndTime(eventData.start, eventData.end),
+        calendar_alarm: false,
+        notify_attendee: 0,
+        ...this.optionalFields(eventData),
+      };
 
       const params = new URLSearchParams();
       params.append('eventdata', JSON.stringify(eventObj));
 
       // idempotent = false: não repetimos a criação para não duplicar eventos.
-      const response = await this.zohoRequest(
+      const response = await this.zohoRequest<{ events?: ZohoEvent[] }>(
         {
           method: 'POST',
           url: this.eventsUrl(calendarId),
@@ -542,12 +574,18 @@ export class ZohoService {
         false,
       );
 
+      const warning = await this.checkDescription(
+        calendarKey,
+        response.data?.events?.[0],
+        eventObj.description,
+      );
       return {
-        message: 'Evento criado com sucesso no Zoho',
+        warning,
+        message: warning ?? 'Evento criado com sucesso no Zoho',
         calendar: calendarKey,
         data: response.data,
       };
-    } catch (error: any) {
+    } catch (error) {
       throw this.toHttpException(error, 'Erro ao criar evento no Zoho');
     }
   }
@@ -555,48 +593,86 @@ export class ZohoService {
   async updateEvent(
     calendar: string | undefined,
     eventId: string,
-    eventData: ZohoEventPayload,
+    eventData: UpdateZohoEventDto,
+  ) {
+    const calendarKey = this.normalizeCalendar(calendar);
+    const calendarId = this.getCalendarId(calendarKey);
+
+    try {
+      const current = await this.getEvent(calendarKey, eventId);
+      if (eventData.etag && current.etag !== eventData.etag)
+        throw this.staleEvent();
+
+      // Clientes antigos copiavam o aviso de descrição ausente para o formulário.
+      // Uma string vazia explícita, por outro lado, significa apagar o texto.
+      const description =
+        eventData.description === LEGACY_PLACEHOLDER && !eventData.etag
+          ? current.description
+          : (eventData.description ?? current.description);
+      const status = eventData.status || current.status;
+      const patch = this.optionalFields(eventData, true);
+      if (eventData.title != null && eventData.title !== current.title)
+        patch.title = eventData.title;
+      if (description !== current.description || status !== current.status) {
+        patch.description = eventDescription(status, description);
+      }
+      if (eventData.start != null || eventData.end != null) {
+        const dates = this.dateAndTime(eventData.start, eventData.end);
+        if (
+          !current.start ||
+          !current.end ||
+          dates.start !== toZohoFormat(current.start) ||
+          dates.end !== toZohoFormat(current.end)
+        ) {
+          patch.dateandtime = dates;
+        }
+      }
+
+      let warning: string | undefined;
+      if (Object.keys(patch).length) {
+        // PATCH preserva campos ausentes (participantes, séries, lembretes etc.).
+        // O Zoho espera o parâmetro eventdata codificado uma única vez.
+        const result = await this.zohoRequest<{ events?: ZohoEvent[] }>(
+          {
+            method: 'PATCH',
+            url: this.eventUrl(calendarId, eventId),
+            params: new URLSearchParams({ eventdata: JSON.stringify(patch) }),
+            headers: { ETag: current.etag },
+          },
+          false,
+        );
+        if (typeof patch.description === 'string') {
+          warning = await this.checkDescription(
+            calendarKey,
+            result.data?.events?.[0],
+            patch.description,
+            eventId,
+          );
+        }
+      }
+
+      return {
+        warning,
+        message: warning ?? 'Evento atualizado com sucesso',
+        calendar: calendarKey,
+      };
+    } catch (error) {
+      throw this.toHttpException(error, 'Erro ao atualizar evento');
+    }
+  }
+
+  async deleteEvent(
+    calendar: string | undefined,
+    eventId: string,
+    expectedEtag?: string,
   ) {
     const calendarKey = this.normalizeCalendar(calendar);
     const calendarId = this.getCalendarId(calendarKey);
 
     try {
       const eventUrl = this.eventUrl(calendarId, eventId);
-      const eventObj = this.buildEventObj(eventData);
-      const etag = await this.getEtag(eventUrl);
-
-      const params = new URLSearchParams();
-      params.append('eventdata', JSON.stringify(eventObj));
-
-      await this.zohoRequest(
-        {
-          method: 'PUT',
-          url: eventUrl,
-          data: params,
-          headers: {
-            'Content-Type': 'application/x-www-form-urlencoded',
-            ETag: etag,
-          },
-        },
-        true,
-      );
-
-      return {
-        message: 'Evento atualizado com sucesso',
-        calendar: calendarKey,
-      };
-    } catch (error: any) {
-      throw this.toHttpException(error, 'Erro ao atualizar evento');
-    }
-  }
-
-  async deleteEvent(calendar: string | undefined, eventId: string) {
-    const calendarKey = this.normalizeCalendar(calendar);
-    const calendarId = this.getCalendarId(calendarKey);
-
-    try {
-      const eventUrl = this.eventUrl(calendarId, eventId);
-      const etag = await this.getEtag(eventUrl);
+      const { etag } = await this.getEvent(calendarKey, eventId);
+      if (expectedEtag && etag !== expectedEtag) throw this.staleEvent();
 
       await this.zohoRequest(
         { method: 'DELETE', url: eventUrl, headers: { ETag: etag } },
@@ -607,7 +683,7 @@ export class ZohoService {
         message: 'Evento deletado com sucesso',
         calendar: calendarKey,
       };
-    } catch (error: any) {
+    } catch (error) {
       throw this.toHttpException(error, 'Erro ao deletar evento');
     }
   }

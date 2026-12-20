@@ -35,7 +35,8 @@ Documentação completa e testável em **`/api`** (Swagger). Resumo:
 | `POST` | `/v1/auth/login` | Público (devolve `access_token`) |
 | `GET` | `/v1/users` · `/v1/users/:id` | `ADMIN` |
 | `POST` `PUT` `DELETE` | `/v1/users` · `/v1/users/:id` | `ADMIN` |
-| `GET` | `/zoho/events?calendar=personal\|tnk_store` | Usuário logado |
+| `GET` | `/zoho/events?calendar=personal\|tnk_store&from=2026-12-01&to=2027-01-01` | Usuário logado |
+| `GET` | `/zoho/events/:id?calendar=personal\|tnk_store` | `ADMIN` |
 | `POST` `PUT` `DELETE` | `/zoho/events` · `/zoho/events/:id` | `ADMIN` |
 | `GET` | `/metrics/youtube?days=30\|90\|365` | `ADMIN` (totais dos canais + métricas do período; cache de 10 min) |
 | `GET` | `/booking/slots` | Público (horários livres: seg–sex, 9h–18h, 1 h, de 24 h a 30 dias à frente) |
@@ -46,6 +47,16 @@ Documentação completa e testável em **`/api`** (Swagger). Resumo:
 | `GET` | `/health` | Público (monitoramento) |
 
 Papéis: `USER` (padrão) e `ADMIN`. O papel vai dentro do token JWT e é conferido no servidor pelo `RolesGuard`.
+
+## Calendário Zoho
+
+A agenda usa datas de Brasília. Em `GET /zoho/events`, `from` é inclusivo e `to` exclusivo, ambos em `YYYY-MM-DD`. Sem datas, a API retorna o mês atual. O painel consulta até 62 dias e a API divide o intervalo em blocos de até 31 dias. A lista de pedidos pendentes cobre os últimos 31 dias, hoje e os próximos 30 dias.
+
+A [listagem do Zoho](https://www.zoho.com/calendar/help/api/get-events-list.html) usa `Accept: application/json+large` para incluir as descrições. As notas da agenda pessoal, os eventos privados em detalhe e os participantes ficam restritos ao administrador. O formulário de edição envia a versão recebida em `etag`. Conflitos retornam HTTP 409.
+
+O site continua usando `PUT /zoho/events/:id`. A API repassa só os campos alterados via [PATCH do Zoho](https://www.zoho.com/calendar/help/api/patch-partial-update-event.html). Omitir `description` conserva o texto. Enviar `""` o apaga. O status fica na primeira linha e é separado das notas na leitura.
+
+Se a gravação não confirmar a descrição, a API consulta o evento uma vez. Se ainda houver divergência, retorna `warning`. Nesse caso, confira o evento antes de tentar novamente para evitar uma duplicata. Uma aprovação sem contato legível é interrompida.
 
 ## Segurança
 

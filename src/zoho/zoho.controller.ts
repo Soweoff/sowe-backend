@@ -1,6 +1,8 @@
 import {
   Controller,
   Get,
+  Header,
+  Req,
   Post,
   Put,
   Delete,
@@ -11,7 +13,7 @@ import {
 } from '@nestjs/common';
 import { ApiBearerAuth } from '@nestjs/swagger';
 import { ZohoService } from './zoho.service';
-import { ZohoEventDto } from './dto/zoho-event.dto';
+import { ZohoEventDto, UpdateZohoEventDto } from './dto/zoho-event.dto';
 import { JwtAuthGuard } from '../auth/guards/jwt-auth.guard';
 import { RolesGuard } from '../auth/guards/roles.guard';
 import { Roles } from '../auth/decorators/roles.decorator';
@@ -25,8 +27,49 @@ export class ZohoController {
   constructor(private readonly zohoService: ZohoService) {}
 
   @Get('events')
-  getEvents(@Query('calendar') calendar?: string) {
-    return this.zohoService.getEvents(calendar);
+  @Header('Cache-Control', 'private, no-store')
+  async getEvents(
+    @Req() req: { user: { role: string } },
+    @Query('calendar') calendar?: string,
+    @Query('from') from?: string,
+    @Query('to') to?: string,
+  ) {
+    const events = await this.zohoService.getEvents(calendar, from, to);
+    if (req.user.role === 'ADMIN') return events;
+
+    // A agenda pessoal inclui contatos de pedidos, mesmo após a aprovação.
+    // O planejamento compartilhado não deve revelar esses dados nem convidados.
+    return events.map((event) => {
+      const restricted = event.calendar === 'personal' || event.isPrivate;
+      return {
+        id: event.id,
+        title:
+          event.isPrivate ||
+          (restricted &&
+            /^(?:⏳\s*)?(?:PENDENTE|Reunião)\s*·/.test(event.title))
+            ? 'Ocupado'
+            : event.title,
+        start: event.start,
+        end: event.end,
+        rrule: event.rrule,
+        duration: event.duration,
+        backgroundColor: event.backgroundColor,
+        borderColor: event.borderColor,
+        calendar: event.calendar,
+        status: event.status,
+        description: restricted ? undefined : event.description,
+      };
+    });
+  }
+
+  @Get('events/:id')
+  @Roles('ADMIN')
+  @Header('Cache-Control', 'private, no-store')
+  getEvent(
+    @Query('calendar') calendar: string | undefined,
+    @Param('id') id: string,
+  ) {
+    return this.zohoService.getEvent(calendar, id);
   }
 
   @Post('events')
@@ -43,7 +86,7 @@ export class ZohoController {
   updateEvent(
     @Query('calendar') calendar: string | undefined,
     @Param('id') id: string,
-    @Body() body: ZohoEventDto,
+    @Body() body: UpdateZohoEventDto,
   ) {
     return this.zohoService.updateEvent(calendar, id, body);
   }
@@ -53,7 +96,8 @@ export class ZohoController {
   deleteEvent(
     @Query('calendar') calendar: string | undefined,
     @Param('id') id: string,
+    @Query('etag') etag?: string,
   ) {
-    return this.zohoService.deleteEvent(calendar, id);
+    return this.zohoService.deleteEvent(calendar, id, etag);
   }
 }
