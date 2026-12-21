@@ -13,7 +13,6 @@
 //  provider = "postgresql"
 //}
 
-
 generator client {
   provider = "prisma-client-js"
 }
@@ -24,11 +23,15 @@ datasource db {
 }
 
 model User {
- id       Int    @id @default(autoincrement())
-  name     String
-  email    String @unique
-  password String
-  role     String @default("USER")
+  studioGrant    StudioGrant?
+  studioProjects StudioProject[]
+  studioOrders   StudioSale[]
+  studioMeetings StudioMeeting[]
+  id             Int             @id @default(autoincrement())
+  name           String
+  email          String          @unique
+  password       String
+  role           String          @default("USER")
 }
 
 // Missões do dia (lista de tarefas gamificada).
@@ -58,4 +61,82 @@ model Holding {
   updatedAt DateTime @default(now()) @updatedAt
 
   @@index([userId])
+}
+
+model StudioGrant {
+  userId Int      @id
+  user   User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  scopes String[]
+}
+
+model StudioProject {
+  id        Int              @id @default(autoincrement())
+  clientId  Int
+  client    User             @relation(fields: [clientId], references: [id], onDelete: Restrict)
+  title     String
+  brief     String
+  due       String
+  version   Int              @default(1)
+  preview   String
+  delivery  String?
+  status    String           @default("REVIEW")
+  feedback  StudioFeedback[]
+  updatedAt DateTime         @default(now()) @updatedAt
+
+  @@index([clientId, due])
+}
+
+model StudioFeedback {
+  id        Int           @id @default(autoincrement())
+  projectId Int
+  project   StudioProject @relation(fields: [projectId], references: [id], onDelete: Cascade)
+  version   Int
+  second    Int
+  message   String
+  createdAt DateTime      @default(now())
+
+  @@index([projectId])
+}
+
+model StudioSale {
+  id        Int    @id @default(autoincrement())
+  reference String @unique
+  channel   String
+  label     String
+  soldAt    String
+  currency  String
+  amount    Int
+  cost      Int
+  clientId  Int?
+  client    User?  @relation(fields: [clientId], references: [id], onDelete: SetNull)
+
+  @@index([clientId])
+  @@index([soldAt])
+}
+
+model StudioMeeting {
+  id       Int    @id @default(autoincrement())
+  eventId  String @unique
+  clientId Int
+  client   User   @relation(fields: [clientId], references: [id], onDelete: Cascade)
+  start    String
+  subject  String
+  status   String @default("PENDING")
+
+  @@index([clientId, start])
+}
+
+model StudioEntry {
+  id          Int      @id @default(autoincrement())
+  kind        String
+  title       String
+  description String
+  cover       String
+  url         String
+  createdAt   DateTime @default(now())
+}
+
+model StudioSelection {
+  id       Int      @id
+  featured String[]
 }

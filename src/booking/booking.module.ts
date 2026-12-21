@@ -1,3 +1,4 @@
+import { PrismaModule } from '../../prisma/prisma.module';
 import { Module } from '@nestjs/common';
 import { ZohoModule } from '../zoho/zoho.module';
 import { BookingService } from './booking.service';
@@ -7,7 +8,7 @@ import {
 } from './booking.controller';
 
 @Module({
-  imports: [ZohoModule],
+  imports: [ZohoModule, PrismaModule],
   controllers: [BookingController, BookingAdminController],
   providers: [BookingService],
 })

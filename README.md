@@ -35,18 +35,46 @@ Documentação completa e testável em **`/api`** (Swagger). Resumo:
 | `POST` | `/v1/auth/login` | Público (devolve `access_token`) |
 | `GET` | `/v1/users` · `/v1/users/:id` | `ADMIN` |
 | `POST` `PUT` `DELETE` | `/v1/users` · `/v1/users/:id` | `ADMIN` |
-| `GET` | `/zoho/events?calendar=personal\|tnk_store&from=2026-12-01&to=2027-01-01` | Usuário logado |
+| `GET` | `/zoho/events?calendar=personal\|tnk_store&from=2026-12-01&to=2027-01-01` | `ADMIN` ou `planner` apenas no TNK |
 | `GET` | `/zoho/events/:id?calendar=personal\|tnk_store` | `ADMIN` |
 | `POST` `PUT` `DELETE` | `/zoho/events` · `/zoho/events/:id` | `ADMIN` |
-| `GET` | `/metrics/youtube?days=30\|90\|365` | `ADMIN` (totais dos canais + métricas do período; cache de 10 min) |
+| `GET` | `/metrics/youtube?days=30\|90\|365` | `ADMIN` ou `metrics` (totais dos canais + métricas do período; cache de 10 min) |
 | `GET` | `/booking/slots` | Público (horários livres: seg–sex, 9h–18h, 1 h, de 24 h a 30 dias à frente) |
 | `POST` | `/booking` | Público (pedido de reunião: entra no Zoho como "⏳ PENDENTE") |
-| `GET` `POST` `DELETE` | `/booking/admin/pending` · `/booking/admin/:id/approve` · `/booking/admin/:id` | `ADMIN` (aprovar ou recusar pedidos) |
+| `GET` `POST` `DELETE` | `/booking/admin/pending` · `/booking/admin/:id/approve` · `/booking/admin/:id` | `ADMIN` ou `requests` (aprovar ou recusar pedidos) |
 | `GET` `POST` `PATCH` `DELETE` | `/tasks` · `/tasks/report?days=7` · `/tasks/:id/complete` · `/tasks/:id/reopen` | `ADMIN` (missões do dia com XP, nível e relatório; cada usuário vê só as suas) |
 | `GET` | `/monday/tasks` | `ADMIN` |
 | `GET` | `/health` | Público (monitoramento) |
 
 Papéis: `USER` (padrão) e `ADMIN`. O papel vai dentro do token JWT e é conferido no servidor pelo `RolesGuard`.
+
+## Atualização da plataforma
+
+Em um banco que já contém o esquema anterior, aplique **uma vez** a extensão aditiva antes de ativar a nova API. Confira o banco selecionado em `DATABASE_URL` e faça o teste primeiro em uma cópia isolada.
+
+```bash
+npx prisma db execute --schema prisma/schema.prisma --file prisma/studio.sql
+npx prisma generate
+npm run build
+npm test -- --runInBand
+```
+
+O SQL cria sete tabelas e relacionamentos em uma transação. Em um banco novo, use somente o fluxo de `db push` abaixo. Publique primeiro a API e depois o painel. Na reversão, volte as versões do site e da API e mantenha os dados criados.
+
+| Recurso | Acesso e comportamento |
+|---|---|
+| `GET /studio/catalog` | Público. Os itens originais estão no site. A API acrescenta publicações e a seleção de destaques. |
+| `GET /studio/me`, `GET /studio/client` | Perfil e histórico da conta autenticada. Sem custos internos ou identificador do Zoho no histórico. |
+| `GET /studio/permissions`, `PUT /studio/permissions/:id` | Apenas ADMIN. A lista vazia de scopes revoga os módulos delegados. |
+| `/studio/clients` | Listagem de contas para projects ou sales. |
+| `/studio/projects` | projects cadastra projetos, envia versões e libera a entrega após aprovação. Só o cliente vinculado comenta ou aprova a versão corrente. |
+| `/studio/sales` | sales registra lotes de até 100 vendas com referência única, valores inteiros em centavos e moeda explícita. Consulta por month no formato AAAA-MM. Exclusão corrige lançamentos locais. |
+| `POST /studio/catalog`, `DELETE /studio/catalog/:id`, `PUT /studio/featured` | catalog publica, remove e escolhe até três destaques. |
+| `POST /booking/mine` | Vincula o pedido à conta autenticada, usando o UID retornado pelo Zoho. Pedidos anônimos continuam em POST /booking. |
+
+O StudioGuard lê as permissões do banco por requisição. ADMIN mantém o acesso integral. A permissão planner permite consultar apenas o calendário TNK em leitura. Recarregue o painel para atualizar o menu após alterar permissões.
+
+O histórico registra solicitações feitas com login e decisões tomadas pela tela de pedidos. Alterações feitas diretamente no Zoho ficam fora desse histórico. Uma falha ao salvar a cópia local após uma ação no Zoho fica no log e não gera um segundo pedido. Não há sincronização automática de pagamentos, reembolsos ou pedidos externos.
 
 ## Calendário Zoho
 
@@ -142,7 +170,8 @@ src/
   zoho/        integração com o Zoho Calendar (token em cache, novas tentativas)
   monday/      integração com o Monday
   metrics/     métricas dos canais do YouTube
-  booking/     agendamento público com aprovação (usa o Zoho, sem tabelas novas)
+  booking/     agendamento com aprovação no Zoho
+  studio/      portal, permissões, projetos, catálogo e vendas
   tasks/       missões do dia (tabela `Task`): XP, nível, sequência e relatório
   health/      rota de monitoramento
   common/      filtros, interceptors, middlewares e utilidades de segurança

@@ -107,6 +107,11 @@ export class UsersService {
         throw new NotFoundException('Usuário não encontrado');
       }
 
+      if (isPrismaError(error, 'P2003')) {
+        throw new ConflictException(
+          'Há projetos ou outros registros vinculados a esta conta.',
+        );
+      }
       throw error;
     }
   }

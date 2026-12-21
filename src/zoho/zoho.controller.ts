@@ -1,3 +1,4 @@
+import { Access, StudioGuard } from '../studio/access';
 import {
   Controller,
   Get,
@@ -18,7 +19,7 @@ import { JwtAuthGuard } from '../auth/guards/jwt-auth.guard';
 import { RolesGuard } from '../auth/guards/roles.guard';
 import { Roles } from '../auth/decorators/roles.decorator';
 
-// Qualquer usuário logado pode VER o planejamento (tela /dashboard).
+// A leitura compartilhada exige a permissão planner e o calendário TNK.
 // Criar, editar e excluir eventos é só para ADMIN.
 @ApiBearerAuth()
 @Controller('zoho')
@@ -27,6 +28,8 @@ export class ZohoController {
   constructor(private readonly zohoService: ZohoService) {}
 
   @Get('events')
+  @UseGuards(StudioGuard)
+  @Access('planner')
   @Header('Cache-Control', 'private, no-store')
   async getEvents(
     @Req() req: { user: { role: string } },
