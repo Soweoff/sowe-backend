@@ -50,7 +50,9 @@ Papéis: `USER` (padrão) e `ADMIN`. O papel vai dentro do token JWT e é confer
 
 ## Atualização da plataforma
 
-Em um banco que já contém o esquema anterior, aplique **uma vez** a extensão aditiva antes de ativar a nova API. Confira o banco selecionado em `DATABASE_URL` e faça o teste primeiro em uma cópia isolada.
+Em bancos com o esquema anterior, a inicialização da API verifica as sete tabelas Studio antes de aceitar tráfego. Se faltar uma delas, executa o arquivo versionado `prisma/studio.sql` e confere o resultado. O arquivo precisa acompanhar o deploy na raiz do projeto, ao lado de `dist/`, dentro da pasta `prisma/`. A mensagem de sucesso no Render é `Studio v1 pronto (7/7 tabelas).`
+
+O SQL usa um bloco atômico com trava transacional, sem remover dados ou alterar tabelas existentes. Em bancos que já têm as sete tabelas, a checagem não executa DDL. Se a conta usada pela API não puder criar tabelas, a agenda, os pedidos e as métricas administrativas seguem disponíveis. A mensagem `Studio v1 incompleto` indica que a migração ainda exige atenção. Execute manualmente o mesmo arquivo com um papel autorizado no banco de destino e reinicie a API.
 
 ```bash
 npx prisma db execute --schema prisma/schema.prisma --file prisma/studio.sql

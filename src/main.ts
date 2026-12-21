@@ -1,3 +1,5 @@
+import { PrismaService } from '../prisma/prisma.service';
+import { prepareStudio } from './studio/prepare-studio';
 import { NestFactory } from '@nestjs/core';
 import type { NestExpressApplication } from '@nestjs/platform-express';
 import { AppModule } from './app.module';
@@ -19,7 +21,10 @@ function getCorsOrigins(): string[] {
 
   if (fromEnv.length > 0) return fromEnv;
 
-  const origins = ['https://sowestudio.com.br', 'https://www.sowestudio.com.br'];
+  const origins = [
+    'https://sowestudio.com.br',
+    'https://www.sowestudio.com.br',
+  ];
 
   if (process.env.NODE_ENV !== 'production') {
     origins.push('http://localhost:5173');
@@ -66,6 +71,8 @@ async function bootstrap() {
 
   app.useGlobalFilters(new HttpExceptionFilter());
   app.useGlobalInterceptors(new LoggingInterceptor());
+  await app.init();
+  await prepareStudio(app.get(PrismaService));
   await app.listen(process.env.PORT || 3000);
 }
-bootstrap();
+void bootstrap();
