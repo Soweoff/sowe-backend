@@ -1,3 +1,7 @@
+import {
+  StudioController,
+  CatalogController,
+} from './studio/studio.controller';
 import { Module, MiddlewareConsumer, NestModule } from '@nestjs/common';
 import { AppController } from './app.controller';
 import { AppService } from './app.service';
@@ -29,7 +33,12 @@ import { HealthController } from './health/health.controller';
     TasksModule,
     WealthModule,
   ],
-  controllers: [AppController, HealthController],
+  controllers: [
+    AppController,
+    HealthController,
+    StudioController,
+    CatalogController,
+  ],
   providers: [AppService],
 })
 export class AppModule implements NestModule {

@@ -1,16 +1,21 @@
-import { BadRequestException, Controller, Get, Query, UseGuards } from '@nestjs/common';
+import { Access, StudioGuard } from '../studio/access';
+import {
+  BadRequestException,
+  Controller,
+  Get,
+  Query,
+  UseGuards,
+} from '@nestjs/common';
 import { ApiBearerAuth } from '@nestjs/swagger';
 import { MetricsService } from './metrics.service';
 import { parsePeriod } from './youtube.utils';
 import { JwtAuthGuard } from '../auth/guards/jwt-auth.guard';
-import { RolesGuard } from '../auth/guards/roles.guard';
-import { Roles } from '../auth/decorators/roles.decorator';
 
-// Métricas dos canais: painel interno, só para administradores.
+// Métricas dos canais: painel interno, acesso por permissão.
 @ApiBearerAuth()
 @Controller('metrics')
-@UseGuards(JwtAuthGuard, RolesGuard)
-@Roles('ADMIN')
+@UseGuards(JwtAuthGuard, StudioGuard)
+@Access('metrics')
 export class MetricsController {
   constructor(private readonly metricsService: MetricsService) {}
 

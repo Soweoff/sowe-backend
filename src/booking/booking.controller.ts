@@ -1,5 +1,8 @@
+import type { AccountRequest } from '../studio/access';
+import { Access, StudioGuard } from '../studio/access';
 import {
   Body,
+  Req,
   Controller,
   Delete,
   Get,
@@ -11,13 +14,8 @@ import {
 import { ApiBearerAuth } from '@nestjs/swagger';
 import { BookingService } from './booking.service';
 import { CreateBookingDto } from './dto/create-booking.dto';
-import {
-  RateLimit,
-  RateLimitGuard,
-} from '../common/security/rate-limit.guard';
+import { RateLimit, RateLimitGuard } from '../common/security/rate-limit.guard';
 import { JwtAuthGuard } from '../auth/guards/jwt-auth.guard';
-import { RolesGuard } from '../auth/guards/roles.guard';
-import { Roles } from '../auth/decorators/roles.decorator';
 
 // Público: qualquer visitante vê os horários livres e envia um pedido.
 @Controller('booking')
@@ -32,6 +30,14 @@ export class BookingController {
     return this.booking.getSlots();
   }
 
+  @Post('mine')
+  @UseGuards(JwtAuthGuard, StudioGuard)
+  @Access('self')
+  @RateLimit({ limit: 20, windowSec: 60 * 60 })
+  mine(@Body() body: CreateBookingDto, @Req() req: AccountRequest) {
+    return this.booking.request(body, req.user.userId);
+  }
+
   @Post()
   @RateLimit({ limit: 20, windowSec: 60 * 60 })
   request(@Body() body: CreateBookingDto) {
@@ -39,11 +45,11 @@ export class BookingController {
   }
 }
 
-// Somente ADMIN: aprovar ou recusar pedidos.
+// ADMIN ou responsável autorizado: aprovar ou recusar pedidos.
 @ApiBearerAuth()
 @Controller('booking/admin')
-@UseGuards(JwtAuthGuard, RolesGuard)
-@Roles('ADMIN')
+@UseGuards(JwtAuthGuard, StudioGuard)
+@Access('requests')
 export class BookingAdminController {
   constructor(private readonly booking: BookingService) {}
 

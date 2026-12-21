@@ -1,8 +1,11 @@
+import { PrismaService } from '../../prisma/prisma.service';
 import {
   ConflictException,
   HttpException,
   HttpStatus,
   Injectable,
+  Optional,
+  Logger,
   NotFoundException,
 } from '@nestjs/common';
 import { ZohoService } from '../zoho/zoho.service';
@@ -32,7 +35,23 @@ export class BookingService {
   // Pedidos são tratados um de cada vez: duas pessoas não pegam o mesmo horário.
   private queue: Promise<unknown> = Promise.resolve();
 
-  constructor(private readonly zoho: ZohoService) {}
+  constructor(
+    private readonly zoho: ZohoService,
+    @Optional() private db?: PrismaService,
+  ) {}
+
+  // O Zoho já concluiu a operação. Nunca induzir o usuário a reenviá-la.
+  private async mirror(write: (db: PrismaService) => Promise<unknown>) {
+    if (!this.db) return;
+    try {
+      await write(this.db);
+    } catch {
+      Logger.warn(
+        'Falha ao atualizar o histórico do pedido no portal.',
+        'BookingService',
+      );
+    }
+  }
 
   private async loadEvents(fresh = false): Promise<CalendarEvents> {
     const cached = this.eventsCache;
@@ -71,7 +90,7 @@ export class BookingService {
     };
   }
 
-  async request(dto: CreateBookingDto) {
+  async request(dto: CreateBookingDto, clientId?: number) {
     // Campo-isca preenchido: finge que deu certo e não cria nada.
     if (dto.website?.trim()) return { ok: true };
 
@@ -95,12 +114,24 @@ export class BookingService {
         );
       }
 
-      const { warning } = await this.zoho.createEvent(
+      const { warning, data } = await this.zoho.createEvent(
         CALENDAR,
         buildPendingEvent(dto, nowLocal),
       );
       this.eventsCache = null;
 
+      const eventId = data?.events?.[0]?.uid;
+      if (clientId && eventId)
+        await this.mirror((db) =>
+          db.studioMeeting.create({
+            data: {
+              eventId,
+              clientId,
+              start: dto.start,
+              subject: dto.subject ?? '',
+            },
+          }),
+        );
       return { ok: true, warning };
     });
   }
@@ -177,7 +208,12 @@ export class BookingService {
       status: 'Agendado',
     });
     this.eventsCache = null;
-
+    await this.mirror((db) =>
+      db.studioMeeting.updateMany({
+        where: { eventId: id },
+        data: { status: 'APPROVED' },
+      }),
+    );
     return { ok: true, warning };
   }
 
@@ -185,6 +221,12 @@ export class BookingService {
     const event = await this.findPending(id);
     await this.zoho.deleteEvent(CALENDAR, id, event.etag);
     this.eventsCache = null;
+    await this.mirror((db) =>
+      db.studioMeeting.updateMany({
+        where: { eventId: id },
+        data: { status: 'DECLINED' },
+      }),
+    );
     return { ok: true };
   }
 }
