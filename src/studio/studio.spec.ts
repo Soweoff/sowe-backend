@@ -80,6 +80,29 @@ describe('Acesso aos módulos do estúdio', () => {
       ),
     ).toBe(true);
   });
+  it('consulta apenas User para o administrador, sem perder a validação do papel', async () => {
+    findUnique.mockResolvedValue({ role: 'ADMIN' });
+    for (const [handler, controller] of [
+      [BookingAdminController.prototype.pending, BookingAdminController],
+      [MetricsController.prototype.getYoutube, MetricsController],
+      [ZohoController.prototype.getEvents, ZohoController],
+    ]) {
+      expect(await check(handler, controller, 'personal', 'ADMIN')).toBe(true);
+      expect(findUnique).toHaveBeenLastCalledWith({
+        where: { id: 42 },
+        select: { role: true, studioGrant: false },
+      });
+    }
+    findUnique.mockResolvedValue({ role: 'USER' });
+    expect(
+      await check(
+        ZohoController.prototype.getEvents,
+        ZohoController,
+        'personal',
+        'ADMIN',
+      ),
+    ).toBe(false);
+  });
   it('exige titularidade e versão na atualização da aprovação', async () => {
     const updateMany = jest.fn().mockResolvedValue({ count: 0 });
     const api = new StudioController({

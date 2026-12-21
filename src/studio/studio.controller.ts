@@ -59,7 +59,8 @@ export class StudioController {
       select: {
         ...summaries,
         role: true,
-        studioGrant: { select: { scopes: true } },
+        studioGrant:
+          req.user.role === 'ADMIN' ? false : { select: { scopes: true } },
       },
     });
   }

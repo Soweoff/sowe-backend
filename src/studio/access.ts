@@ -36,9 +36,18 @@ export class StudioGuard implements CanActivate {
     ]);
     const req = ctx.switchToHttp().getRequest<AccountRequest>();
     if (!allow?.length || !req.user?.userId) return false;
+    // O papel sempre vem de User. Só a delegação precisa da tabela StudioGrant.
+    // Se um token antigo ainda disser ADMIN, a comparação abaixo também o rejeita.
+    const needsGrant =
+      req.user.role !== 'ADMIN' &&
+      !allow.includes('self') &&
+      !allow.every((k) => k === 'owner');
     const user = await this.db.user.findUnique({
       where: { id: req.user.userId },
-      select: { role: true, studioGrant: { select: { scopes: true } } },
+      select: {
+        role: true,
+        studioGrant: needsGrant ? { select: { scopes: true } } : false,
+      },
     });
     if (!user || req.user.role !== user.role) return false;
     if (user.role === 'ADMIN' || allow.includes('self')) return true;
