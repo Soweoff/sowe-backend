@@ -87,8 +87,9 @@ export class ZohoController {
     @Query('calendar') calendar: string | undefined,
     @Param('id') id: string,
     @Body() body: UpdateZohoEventDto,
+    @Query('onDate') onDate?: string,
   ) {
-    return this.zohoService.updateEvent(calendar, id, body);
+    return this.zohoService.updateEvent(calendar, id, body, onDate);
   }
 
   @Delete('events/:id')
@@ -97,7 +98,8 @@ export class ZohoController {
     @Query('calendar') calendar: string | undefined,
     @Param('id') id: string,
     @Query('etag') etag?: string,
+    @Query('onDate') onDate?: string,
   ) {
-    return this.zohoService.deleteEvent(calendar, id, etag);
+    return this.zohoService.deleteEvent(calendar, id, etag, onDate);
   }
 }

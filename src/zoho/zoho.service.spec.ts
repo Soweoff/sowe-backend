@@ -4,6 +4,7 @@ import { ZohoController } from './zoho.controller';
 import { ZohoService } from './zoho.service';
 import { eventRanges, readDescription, zohoLocalDate } from './zoho.events';
 import { BookingService } from '../booking/booking.service';
+import { expandBusy } from '../booking/booking.utils';
 
 const id = 'teste@zoho.com';
 const notes =
@@ -45,6 +46,66 @@ function setup() {
 afterEach(() => jest.restoreAllMocks());
 
 describe('Descrições no Zoho', () => {
+  it.each(['tnk_store', 'personal'])(
+    'mantém a grade de seis semanas de %s quando uma janela inclui um item sem UID',
+    async (calendar) => {
+      const { zoho, request, reply } = setup();
+      reply(event);
+      reply({});
+      reply({});
+      const rows = await zoho.getEvents(calendar, '2026-11-29', '2027-01-10');
+      expect(rows).toMatchObject([{ id, description: notes }]);
+      expect(request).toHaveBeenCalledTimes(3);
+      expect(request.mock.calls[2][0].params).toEqual(
+        request.mock.calls[1][0].params,
+      );
+      expect(request.mock.calls[2][0].headers?.Accept).toBeUndefined();
+    },
+  );
+
+  it('recupera IDs na leitura normal sem misturar descrições de eventos com mesmo título', async () => {
+    const { zoho, reply } = setup();
+    reply({ ...event, uid: undefined, description: 'Não copiar' }, event);
+    reply(
+      { ...event, uid: 'outro', description: undefined },
+      { ...event, description: undefined },
+      {},
+    );
+    expect(await zoho.getEvents('personal')).toMatchObject([
+      { id, description: notes },
+      { id: 'outro', description: '', descriptionLoaded: false },
+    ]);
+  });
+
+  it('um horário sem UID permanece ocupado sem expor um alvo para edição', async () => {
+    const { zoho, reply } = setup();
+    const row = { ...event, uid: undefined };
+    reply(row);
+    reply(row);
+    expect(await zoho.getEvents('personal')).toEqual([]);
+    reply(row, {});
+    const slots = await zoho.getEvents(
+      'personal',
+      '2026-12-22',
+      '2026-12-23',
+      'availability',
+    );
+    expect(slots).toMatchObject([
+      { id: '', title: 'Ocupado', description: '' },
+    ]);
+    expect(expandBusy(slots, '2026-12-22', '2026-12-22')).toEqual([
+      { start: edit.start, end: edit.end },
+    ]);
+  });
+
+  it('recusa disponibilidade se um compromisso vier sem UID nem horário utilizável', async () => {
+    const { zoho, reply } = setup();
+    reply({ title: 'Evento incompleto' });
+    await expect(
+      zoho.getEvents('personal', '2026-12-22', '2026-12-23', 'availability'),
+    ).rejects.toMatchObject({ status: 502 });
+  });
+
   it('pede descrição e recupera texto e status na listagem', async () => {
     const { zoho, request } = setup();
     request.mockImplementationOnce((config) =>
@@ -139,9 +200,7 @@ describe('Integração do calendário com o painel e o agendamento público', ()
     expect(request.mock.calls[1][0].url).toBe(
       'https://example.invalid/calendars/store-test/events/teste@zoho.com',
     );
-    expect(request.mock.calls[1][0].headers?.Accept).toBe(
-      'application/json+large',
-    );
+    expect(request.mock.calls[1][0].headers?.Accept).toBeUndefined();
   });
 
   it('avisa sobre divergência sem repetir a criação', async () => {
@@ -288,6 +347,133 @@ describe('Integração do calendário com o painel e o agendamento público', ()
 });
 
 describe('Edições parciais no Zoho', () => {
+  const day = '2026-12-22';
+  const summary = { ...event, description: undefined };
+
+  it('distingue um evento Feito sem notas de uma lista que omitiu a descrição', async () => {
+    const { zoho, reply } = setup();
+    reply(
+      { ...event, description: '[STATUS:Feito] \n\n' },
+      { ...summary, uid: 'outro' },
+    );
+    expect(await zoho.getEvents('personal')).toMatchObject([
+      { status: 'Feito', description: '', descriptionLoaded: true },
+      { description: '', descriptionLoaded: false },
+    ]);
+  });
+
+  it('lê a descrição sem ETag, mas exige uma versão para gravar ou excluir', async () => {
+    const { zoho, reply, request } = setup();
+    const unversioned = { ...event, etag: undefined };
+    reply(unversioned);
+    expect((await zoho.getEvent('personal', id)).description).toBe(notes);
+    reply(unversioned);
+    await expect(zoho.updateEvent('personal', id, edit)).rejects.toMatchObject({
+      status: 502,
+    });
+    reply(unversioned);
+    await expect(zoho.deleteEvent('personal', id)).rejects.toMatchObject({
+      status: 502,
+    });
+    expect(
+      request.mock.calls.every(([config]) => config.method === 'GET'),
+    ).toBe(true);
+  });
+
+  it('mantém a identificação da consulta direta e rejeita outro UID', async () => {
+    const { zoho, reply } = setup();
+    reply({ ...event, uid: undefined });
+    expect(await zoho.getEvent('personal', id)).toMatchObject({
+      id,
+      description: notes,
+    });
+    reply({ ...event, uid: 'outro' });
+    await expect(
+      zoho.deleteEvent('personal', id, event.etag),
+    ).rejects.toMatchObject({ status: 404 });
+  });
+
+  it('edita só o título se o detalhe falhar, conferindo a agenda do dia original', async () => {
+    const { zoho, reply, request, sent } = setup();
+    jest.spyOn(console, 'error').mockImplementation(() => undefined);
+    request.mockRejectedValueOnce({ response: { status: 400 } });
+    await expect(zoho.getEvent('personal', id)).rejects.toMatchObject({
+      status: 400,
+    });
+    reply({ ...event, uid: 'outro', etag: '456' }, summary);
+    reply(event);
+    const controller = new ZohoController(zoho);
+    await controller.updateEvent(
+      'personal',
+      id,
+      { title: edit.title, etag: '123' },
+      day,
+    );
+    expect(sent()).toEqual({ title: edit.title });
+    expect(request.mock.calls[1][0]).toMatchObject({
+      url: 'https://example.invalid/calendars/personal-test/events',
+      params: {
+        range: JSON.stringify({
+          start: '20261222T030000Z',
+          end: '20261223T025959Z',
+        }),
+      },
+    });
+    expect(request.mock.calls[2][0]).toMatchObject({
+      method: 'PATCH',
+      headers: { ETag: '123' },
+    });
+  });
+
+  it('exclui pelo UID e versão do dia mesmo quando a lista não tem descrição', async () => {
+    const { zoho, reply, request } = setup();
+    reply(summary);
+    reply();
+    await new ZohoController(zoho).deleteEvent(
+      'tnk_store',
+      id,
+      event.etag,
+      day,
+    );
+    expect(request.mock.calls[1][0]).toMatchObject({
+      method: 'DELETE',
+      url: 'https://example.invalid/calendars/store-test/events/teste@zoho.com',
+      headers: { ETag: event.etag },
+    });
+  });
+
+  it('rejeita edição e exclusão se a versão do dia mudou e não envia dados', async () => {
+    const { zoho, reply, request } = setup();
+    reply(summary);
+    await expect(
+      zoho.updateEvent('personal', id, { etag: '122', title: 'A' }, day),
+    ).rejects.toMatchObject({ status: 409 });
+    reply(summary);
+    await expect(
+      zoho.deleteEvent('personal', id, '122', day),
+    ).rejects.toMatchObject({ status: 409 });
+    expect(
+      request.mock.calls.every(([config]) => config.method === 'GET'),
+    ).toBe(true);
+  });
+
+  it('não troca o status às cegas e permite limpeza explícita de texto carregado pelo detalhe', async () => {
+    const { zoho, reply, sent } = setup();
+    reply(summary);
+    await expect(
+      zoho.updateEvent('personal', id, { etag: '123', status: 'Feito' }, day),
+    ).rejects.toMatchObject({ status: 409 });
+    reply(summary);
+    reply({ ...event, description: '[STATUS:Agendado]' });
+    await zoho.updateEvent(
+      'personal',
+      id,
+      { etag: '123', status: 'Agendado', description: '' },
+      day,
+    );
+    expect(sent()).toEqual({ description: '[STATUS:Agendado] \n\n' });
+  });
+
   it('altera texto de evento de dia inteiro sem forçar novo horário ou remover recorrência', async () => {
     const { zoho, reply, sent } = setup();
     const allDay = {

@@ -44,6 +44,7 @@ export class BookingService {
       CALENDAR,
       today,
       addDaysLocal(today, MAX_DAYS_AHEAD + 1),
+      'availability',
     );
     this.eventsCache = { at: Date.now(), events };
     return events;
@@ -110,6 +111,10 @@ export class BookingService {
     const event = await this.zoho.getEvent(CALENDAR, id);
     if (!isPendingEvent(event))
       throw new NotFoundException('Pedido não encontrado.');
+    if (!event.etag)
+      throw new ConflictException(
+        'Não foi possível confirmar a versão do pedido.',
+      );
     return event;
   }
 
