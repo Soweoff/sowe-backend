@@ -44,6 +44,7 @@ export class BookingService {
       CALENDAR,
       today,
       addDaysLocal(today, MAX_DAYS_AHEAD + 1),
+      'availability',
     );
     this.eventsCache = { at: Date.now(), events };
     return events;

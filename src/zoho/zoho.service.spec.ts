@@ -4,6 +4,7 @@ import { ZohoController } from './zoho.controller';
 import { ZohoService } from './zoho.service';
 import { eventRanges, readDescription, zohoLocalDate } from './zoho.events';
 import { BookingService } from '../booking/booking.service';
+import { expandBusy } from '../booking/booking.utils';
 
 const id = 'teste@zoho.com';
 const notes =
@@ -45,6 +46,66 @@ function setup() {
 afterEach(() => jest.restoreAllMocks());
 
 describe('Descrições no Zoho', () => {
+  it.each(['tnk_store', 'personal'])(
+    'mantém a grade de seis semanas de %s quando uma janela inclui um item sem UID',
+    async (calendar) => {
+      const { zoho, request, reply } = setup();
+      reply(event);
+      reply({});
+      reply({});
+      const rows = await zoho.getEvents(calendar, '2026-11-29', '2027-01-10');
+      expect(rows).toMatchObject([{ id, description: notes }]);
+      expect(request).toHaveBeenCalledTimes(3);
+      expect(request.mock.calls[2][0].params).toEqual(
+        request.mock.calls[1][0].params,
+      );
+      expect(request.mock.calls[2][0].headers?.Accept).toBeUndefined();
+    },
+  );
+
+  it('recupera IDs na leitura normal sem misturar descrições de eventos com mesmo título', async () => {
+    const { zoho, reply } = setup();
+    reply({ ...event, uid: undefined, description: 'Não copiar' }, event);
+    reply(
+      { ...event, uid: 'outro', description: undefined },
+      { ...event, description: undefined },
+      {},
+    );
+    expect(await zoho.getEvents('personal')).toMatchObject([
+      { id, description: notes },
+      { id: 'outro', description: '', descriptionLoaded: false },
+    ]);
+  });
+
+  it('um horário sem UID permanece ocupado sem expor um alvo para edição', async () => {
+    const { zoho, reply } = setup();
+    const row = { ...event, uid: undefined };
+    reply(row);
+    reply(row);
+    expect(await zoho.getEvents('personal')).toEqual([]);
+    reply(row, {});
+    const slots = await zoho.getEvents(
+      'personal',
+      '2026-12-22',
+      '2026-12-23',
+      'availability',
+    );
+    expect(slots).toMatchObject([
+      { id: '', title: 'Ocupado', description: '' },
+    ]);
+    expect(expandBusy(slots, '2026-12-22', '2026-12-22')).toEqual([
+      { start: edit.start, end: edit.end },
+    ]);
+  });
+
+  it('recusa disponibilidade se um compromisso vier sem UID nem horário utilizável', async () => {
+    const { zoho, reply } = setup();
+    reply({ title: 'Evento incompleto' });
+    await expect(
+      zoho.getEvents('personal', '2026-12-22', '2026-12-23', 'availability'),
+    ).rejects.toMatchObject({ status: 502 });
+  });
+
   it('pede descrição e recupera texto e status na listagem', async () => {
     const { zoho, request } = setup();
     request.mockImplementationOnce((config) =>

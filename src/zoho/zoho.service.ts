@@ -501,43 +501,93 @@ export class ZohoService {
     return { ...current, etag: current.etag };
   }
 
-  async getEvents(calendar?: string, from?: string, to?: string) {
+  private async listWindow(
+    url: string,
+    range: { start: string; end: string },
+    includeDescription: boolean,
+  ) {
+    const res = await this.zohoRequest<{ events?: ZohoEvent[] }>(
+      {
+        method: 'GET',
+        url,
+        headers: includeDescription ? ZOHO_DETAILS : undefined,
+        params: {
+          range: JSON.stringify(range),
+          timezone: 'America/Sao_Paulo',
+        },
+      },
+      true,
+    );
+    if (!Array.isArray(res.data?.events)) {
+      throw new HttpException(
+        'O Zoho não retornou a agenda.',
+        HttpStatus.BAD_GATEWAY,
+      );
+    }
+    return res.data.events;
+  }
+
+  async getEvents(
+    calendar?: string,
+    from?: string,
+    to?: string,
+    purpose: 'calendar' | 'availability' = 'calendar',
+  ) {
     const key = this.normalizeCalendar(calendar);
     const url = this.eventsUrl(this.getCalendarId(key));
     try {
       const events = new Map<string, ZohoEvent>();
+      const busy: ReturnType<ZohoService['mapEvent']>[] = [];
+      const withNotes = purpose === 'calendar';
+      const hasUid = (row: ZohoEvent) =>
+        typeof row?.uid === 'string' && row.uid.trim().length > 0;
       for (const range of eventRanges(from, to)) {
-        const res = await this.zohoRequest<{ events?: ZohoEvent[] }>(
-          {
-            method: 'GET',
-            url,
-            headers: ZOHO_DETAILS,
-            params: {
-              range: JSON.stringify(range),
-              timezone: 'America/Sao_Paulo',
-            },
-          },
-          true,
-        );
-        if (!Array.isArray(res.data?.events)) {
-          throw new HttpException(
-            'O Zoho não retornou a agenda.',
-            HttpStatus.BAD_GATEWAY,
+        let rows = await this.listWindow(url, range, withNotes);
+        // A resposta detalhada pode conter itens sem UID. Tentar uma única
+        // leitura comum da mesma janela. Nunca associar por título ou posição.
+        if (withNotes && rows.some((row) => !hasUid(row))) {
+          const basic = await this.listWindow(url, range, false);
+          const detailed = rows.filter(hasUid);
+          const identified = basic.filter(hasUid);
+          console.info(
+            `ZOHO LIST: com UID (detalhada) ${detailed.length}/${rows.length}, (normal) ${identified.length}/${basic.length}`,
           );
+          rows = [...detailed, ...identified];
         }
-        for (const event of res.data.events) {
-          if (!event.uid)
-            throw new HttpException(
-              'Evento do Zoho sem identificador.',
-              HttpStatus.BAD_GATEWAY,
+        for (const event of rows) {
+          if (!hasUid(event)) {
+            // Não inventar um ID para editar ou excluir. Um compromisso sem
+            // identificador ainda pode ocupar horário na agenda pública.
+            if (withNotes || (event && !Object.keys(event).length)) continue;
+            const slot = this.mapEvent(
+              {
+                uid: '',
+                title: 'Ocupado',
+                dateandtime: event?.dateandtime,
+                start: event?.start,
+                end: event?.end,
+                rrule: event?.rrule,
+              },
+              key,
             );
+            if (!slot.start || !slot.end) {
+              throw new HttpException(
+                'O Zoho não confirmou os horários ocupados.',
+                HttpStatus.BAD_GATEWAY,
+              );
+            }
+            busy.push(slot);
+            continue;
+          }
           // Uma série ou um evento longo pode aparecer nas duas janelas.
           const previous = events.get(event.uid);
           if (!previous || (!previous.description && event.description))
             events.set(event.uid, event);
         }
       }
-      return Array.from(events.values(), (event) => this.mapEvent(event, key));
+      return Array.from(events.values(), (event) =>
+        this.mapEvent(event, key),
+      ).concat(busy);
     } catch (error) {
       throw this.toHttpException(error, 'Erro ao buscar eventos do Zoho');
     }
