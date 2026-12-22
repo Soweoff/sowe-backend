@@ -18,6 +18,44 @@ export interface ZohoEvent {
   isprivate?: boolean;
 }
 
+// Uma janela vazia pode chegar como uma mensagem dentro de "events".
+// Não basta a ausência de UID: um compromisso privado também pode não ter UID.
+export function isEmptyListMarker(value: unknown): boolean {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
+  const row = value as Record<string, unknown>;
+  const keys = Object.keys(row);
+  if (!keys.length) return true;
+  const message = row.message ?? row.msg;
+  return (
+    keys.every((key) => ['message', 'msg', 'code', 'status'].includes(key)) &&
+    typeof message === 'string' &&
+    /^no events?(?: found| available| to display)?[.!]?$/i.test(
+      message.trim(),
+    ) &&
+    (row.status == null ||
+      row.status === 200 ||
+      row.status === '200' ||
+      (typeof row.status === 'string' &&
+        row.status.toLowerCase() === 'success')) &&
+    (row.code == null || [0, 200, '0', '200'].some((code) => row.code === code))
+  );
+}
+
+// Diagnóstico com vocabulário fixo. Nunca registrar valores ou nomes livres
+// vindos da agenda (podem conter contatos ou identificadores).
+export function eventShape(value: unknown): string {
+  if (!value || typeof value !== 'object')
+    return value === null ? 'null' : typeof value;
+  if (Array.isArray(value)) return 'array';
+  const fields = (
+    'message msg status code error data events event caluid calid timezone hasmore more count ' +
+    'uid id title start end dateandtime rrule isallday isprivate description duration etag range calendar calendaruid'
+  ).split(' ');
+  const keys = Object.keys(value).map((key) => key.toLowerCase());
+  const known = fields.filter((field) => keys.includes(field));
+  return `${known.join(',')};other=${keys.length - known.length}`;
+}
+
 export function eventDescription(status: string, description: string) {
   const value = `[STATUS:${status}] \n\n${description}`;
   if (value.length > 10000)
