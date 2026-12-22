@@ -106,6 +106,122 @@ describe('Descrições no Zoho', () => {
     ).rejects.toMatchObject({ status: 502 });
   });
 
+  it('reconhece a mensagem de janela vazia sem ignorar uma reserva na mesma resposta', async () => {
+    const { zoho, reply, request } = setup();
+    reply({ message: 'No events found.' });
+    expect(
+      await zoho.getEvents(
+        'personal',
+        '2026-12-22',
+        '2026-12-23',
+        'availability',
+      ),
+    ).toEqual([]);
+    reply({ msg: 'No Events Found' }, event);
+    const busy = await zoho.getEvents(
+      'personal',
+      '2026-12-22',
+      '2026-12-23',
+      'availability',
+    );
+    expect(busy).toMatchObject([{ id, title: event.title, description: '' }]);
+    expect(expandBusy(busy, '2026-12-22', '2026-12-22')).toEqual([
+      { start: edit.start, end: edit.end },
+    ]);
+    expect(request).toHaveBeenCalledTimes(2);
+  });
+
+  it('confirma metadados sem evento por ocorrência, sem descartar horários já conhecidos', async () => {
+    const { zoho, request, reply } = setup();
+    reply({ caluid: 'calendar' }, event);
+    reply();
+    const slots = await zoho.getEvents(
+      'personal',
+      '2026-12-22',
+      '2026-12-23',
+      'availability',
+    );
+    expect(request.mock.calls[1][0].params).toEqual({
+      ...request.mock.calls[0][0].params,
+      byinstance: true,
+    });
+    expect(slots).toMatchObject([{ id, start: '2026-12-22T09:00:00' }]);
+  });
+
+  it('não descarta outra ocorrência do mesmo UID ao conciliar as duas consultas', async () => {
+    const { zoho, reply } = setup();
+    reply({ caluid: 'calendar' }, event);
+    reply(event, {
+      ...event,
+      dateandtime: { start: '20261223T090000', end: '20261223T100000' },
+    });
+    const busy = await zoho.getEvents(
+      'personal',
+      '2026-12-22',
+      '2026-12-24',
+      'availability',
+    );
+    expect(busy.map((item) => item.start)).toEqual([
+      '2026-12-22T09:00:00',
+      '2026-12-23T09:00:00',
+    ]);
+  });
+
+  it('mantém duas ocorrências com o mesmo UID na confirmação de uma série sem datas', async () => {
+    const { zoho, reply } = setup();
+    reply({ uid: id });
+    reply(event, {
+      ...event,
+      dateandtime: { start: '20261223T090000', end: '20261223T100000' },
+    });
+    const slots = await zoho.getEvents(
+      'personal',
+      '2026-12-22',
+      '2026-12-24',
+      'availability',
+    );
+    expect(expandBusy(slots, '2026-12-22', '2026-12-23')).toEqual([
+      { start: edit.start, end: edit.end },
+      { start: '2026-12-23T09:00', end: '2026-12-23T10:00' },
+    ]);
+  });
+
+  it.each([
+    {
+      uid: id,
+      dateandtime: { start: '20261222T100000', end: '20261222T090000' },
+    },
+    { title: 'Privado', message: 'No events found' },
+    { error: 'access denied' },
+    { message: 'Unavailable' },
+    { message: 'No events found', status: 'error' },
+    { uid: 'sem-inicio', end: '20261223T110000' },
+    { start: '20261223T110000' },
+    { title: 'Novo compromisso' },
+  ])('não libera horário com resposta incompleta ou erro %#', async (bad) => {
+    const { reply, booking } = setup();
+    reply(bad);
+    reply();
+    await expect(booking.getSlots()).rejects.toMatchObject({ status: 502 });
+  });
+
+  it('bloqueia a gravação se a segunda consulta não confirmar a janela', async () => {
+    const { reply, booking, request } = setup();
+    reply({ caluid: 'calendar' });
+    reply({ message: 'Erro de leitura' });
+    await expect(
+      booking.request({
+        name: 'Ana',
+        contact: 'ana@example.org',
+        start: edit.start,
+      }),
+    ).rejects.toMatchObject({ status: 502 });
+    expect(request.mock.calls.map(([config]) => config.method)).toEqual([
+      'GET',
+      'GET',
+    ]);
+  });
+
   it('pede descrição e recupera texto e status na listagem', async () => {
     const { zoho, request } = setup();
     request.mockImplementationOnce((config) =>

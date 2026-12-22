@@ -13,6 +13,8 @@ import {
 
 import {
   type ZohoEvent,
+  isEmptyListMarker,
+  eventShape,
   eventDescription,
   readDescription,
   ZOHO_DETAILS,
@@ -505,6 +507,7 @@ export class ZohoService {
     url: string,
     range: { start: string; end: string },
     includeDescription: boolean,
+    byInstance = false,
   ) {
     const res = await this.zohoRequest<{ events?: ZohoEvent[] }>(
       {
@@ -513,6 +516,7 @@ export class ZohoService {
         headers: includeDescription ? ZOHO_DETAILS : undefined,
         params: {
           range: JSON.stringify(range),
+          ...(byInstance ? { byinstance: true } : {}),
           timezone: 'America/Sao_Paulo',
         },
       },
@@ -525,6 +529,67 @@ export class ZohoService {
       );
     }
     return res.data.events;
+  }
+
+  private hasTime(event: ZohoEvent) {
+    const start = zohoLocalDate(event?.dateandtime?.start ?? event?.start);
+    const end = zohoLocalDate(event?.dateandtime?.end ?? event?.end);
+    if (!start || !end || start.length !== end.length) return false;
+    // Lembretes de dia inteiro não ocupam uma entrevista.
+    return start.length === 10 ? end >= start : end > start;
+  }
+
+  private async availabilityWindow(
+    url: string,
+    range: { start: string; end: string },
+    rows: ZohoEvent[],
+  ) {
+    rows = rows.filter((row) => !isEmptyListMarker(row));
+    const incomplete = rows.filter((row) => !this.hasTime(row));
+    if (!incomplete.length) return rows;
+
+    // Uma segunda leitura por ocorrência é independente da lista de séries.
+    // Nunca descartar horários já recebidos, nem associar eventos pelo título.
+    console.warn(`ZOHO AVAIL: item incompleto (${eventShape(incomplete[0])})`);
+    const occurrences = (await this.listWindow(url, range, false, true)).filter(
+      (row) => !isEmptyListMarker(row),
+    );
+    const confirmed =
+      occurrences.every((row) => this.hasTime(row)) &&
+      incomplete.every((row) => {
+        if (!row || typeof row !== 'object' || Array.isArray(row)) return false;
+        if (typeof row.uid === 'string' && row.uid.trim()) {
+          return occurrences.some((item) => item.uid === row.uid);
+        }
+        // Metadados do calendário sem indício de compromisso. Só aceitar
+        // quando a leitura por ocorrência tiver confirmado a janela inteira.
+        return Object.keys(row).every((key) =>
+          ['caluid', 'calid', 'timezone', 'range'].includes(key),
+        );
+      });
+    if (!confirmed) {
+      console.warn(
+        `ZOHO AVAIL: janela sem confirmação (${eventShape(occurrences[0])})`,
+      );
+      throw new HttpException(
+        'O Zoho não confirmou os horários ocupados.',
+        HttpStatus.BAD_GATEWAY,
+      );
+    }
+    // As ocorrências de uma série têm o mesmo UID. Preservar cada horário
+    // e não expandir novamente a recorrência devolvida pelo Zoho.
+    const complete = rows.filter((row) => this.hasTime(row));
+    const sameSlot = (row: ZohoEvent, item: ZohoEvent) =>
+      row.uid === item.uid &&
+      (row.dateandtime?.start ?? row.start) ===
+        (item.dateandtime?.start ?? item.start) &&
+      (row.dateandtime?.end ?? row.end) === (item.dateandtime?.end ?? item.end);
+    return [
+      ...complete,
+      ...occurrences
+        .filter((row) => !complete.some((item) => sameSlot(row, item)))
+        .map((row) => ({ ...row, rrule: undefined })),
+    ];
   }
 
   async getEvents(
@@ -543,6 +608,9 @@ export class ZohoService {
         typeof row?.uid === 'string' && row.uid.trim().length > 0;
       for (const range of eventRanges(from, to)) {
         let rows = await this.listWindow(url, range, withNotes);
+        if (!withNotes) {
+          rows = await this.availabilityWindow(url, range, rows);
+        }
         // A resposta detalhada pode conter itens sem UID. Tentar uma única
         // leitura comum da mesma janela. Nunca associar por título ou posição.
         if (withNotes && rows.some((row) => !hasUid(row))) {
@@ -555,30 +623,25 @@ export class ZohoService {
           rows = [...detailed, ...identified];
         }
         for (const event of rows) {
-          if (!hasUid(event)) {
-            // Não inventar um ID para editar ou excluir. Um compromisso sem
-            // identificador ainda pode ocupar horário na agenda pública.
-            if (withNotes || (event && !Object.keys(event).length)) continue;
-            const slot = this.mapEvent(
-              {
-                uid: '',
-                title: 'Ocupado',
-                dateandtime: event?.dateandtime,
-                start: event?.start,
-                end: event?.end,
-                rrule: event?.rrule,
-              },
-              key,
+          if (!withNotes) {
+            // A consulta pública usa só horário, repetição e o título que
+            // identifica os pedidos pendentes. Não copiar notas ou contatos.
+            busy.push(
+              this.mapEvent(
+                {
+                  uid: hasUid(event) ? event.uid : '',
+                  title: hasUid(event) ? event.title : 'Ocupado',
+                  dateandtime: event.dateandtime,
+                  start: event.start,
+                  end: event.end,
+                  rrule: event.rrule,
+                },
+                key,
+              ),
             );
-            if (!slot.start || !slot.end) {
-              throw new HttpException(
-                'O Zoho não confirmou os horários ocupados.',
-                HttpStatus.BAD_GATEWAY,
-              );
-            }
-            busy.push(slot);
             continue;
           }
+          if (!hasUid(event)) continue;
           // Uma série ou um evento longo pode aparecer nas duas janelas.
           const previous = events.get(event.uid);
           if (!previous || (!previous.description && event.description))
